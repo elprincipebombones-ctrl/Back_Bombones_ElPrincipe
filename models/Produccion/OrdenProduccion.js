@@ -6,6 +6,13 @@ const OrdenProduccion = sequelize.define(
   {
     id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
     numero: { type: DataTypes.STRING(20), allowNull: false, unique: true },
+    tipoOrden: {
+      type: DataTypes.STRING(2),
+      allowNull: false,
+      defaultValue: 'OP',
+      field: 'tipo_orden',
+      validate: { isIn: [['OP', 'OS']] },
+    },
     fecha: { type: DataTypes.DATEONLY, allowNull: false },
     usuarioId: { type: DataTypes.UUID, allowNull: false, field: 'usuario_id' },
     estado: {

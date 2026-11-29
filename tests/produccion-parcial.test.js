@@ -11,6 +11,9 @@ const {
 const {
   confirmarSalidaMp,
   obtenerSaldosLotes,
+  simularOrden,
+  siguienteNumeroOrden,
+  reemplazarDetallesOrden,
 } = require('../services/produccion/orden-produccion.service');
 const control = require('../services/produccion/control-produccion.service');
 const migration = require('../database/migrations/20260930000001-produccion-pep-parciales');
@@ -55,6 +58,7 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
     'UnidadMedida',
     'Bodega',
     'Producto',
+    'CategoriaProducto',
     'MovimientoInventario',
     'DetalleMovimiento',
     'InventarioBloqueoLote',
@@ -64,6 +68,8 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
     'ResultadoProduccion',
     'FormulaProducto',
     'FormulaComponente',
+    'FamiliaMpCarnica',
+    'CondicionTermica',
     'ConversionUnidad',
     'MermaProduccion',
     'OrdenProduccionSimulacion',
@@ -86,6 +92,7 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
     await qi.createTable(model.tableName, attrs);
   }
   await pg.exec(`CREATE SEQUENCE movimientos_en_numero_seq; CREATE SEQUENCE movimientos_sa_numero_seq;
+    CREATE SEQUENCE ordenes_produccion_numero_seq;
     ALTER TABLE movimientos_inventario ADD UNIQUE (origen, origen_id, tipo_documento);
     ALTER TABLE resultados_produccion ADD UNIQUE (orden_produccion_id, producto_terminado_id);`);
   await migration.up(qi);
@@ -93,8 +100,18 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   await migration.down(qi);
   await migration.up(qi);
   await migrationSolicitudes.up(qi);
+  await pg.exec(`ALTER TABLE movimientos_inventario DROP CONSTRAINT movimientos_inventario_origen_origen_id_tipo_documento_key;
+    CREATE UNIQUE INDEX movimientos_otro_origen_unique ON movimientos_inventario(origen,origen_id,tipo_documento) WHERE origen <> 'RECEPCION';`);
+  const migrationBodegas = require('../database/migrations/20261128000001-produccion-salidas-por-bodega');
+  await migrationBodegas.up(qi);
+  const migrationSe = require('../database/migrations/20261129000001-semielaborados-os-es');
+  await migrationBodegas.down(qi);
+  await migrationBodegas.up(qi);
   await migrationSolicitudes.down(qi);
   await migrationSolicitudes.up(qi);
+  await migrationSe.up(qi);
+  await migrationSe.down(qi);
+  await migrationSe.up(qi);
   assert.equal(await models.Bodega.count({ where: { codigo: 'PEP' } }), 1);
   const usuarioId = randomUUID();
   // Usuario mínimo para las FK nuevas, sin depender de autenticación en esta prueba de servicio.
@@ -128,6 +145,7 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   const pt = await crearProducto('SUPER', 'PT');
   const mini = await crearProducto('MINI', 'PT');
   const origen = await models.Bodega.create({ codigo: 'MP', nombre: 'MP', tipo: 'GENERAL' });
+  await origen.update({ esBodegaSeDefault: true });
   const destino = await models.Bodega.create({
     codigo: 'PT',
     nombre: 'PT',
@@ -421,6 +439,35 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   const opciones = await solicitudes.catalogos(orden.id, 'ADICIONAL');
   const opcion = opciones.lotes.find((l) => l.lote === 'NUEVO');
   assert.ok(opcion);
+  const bloqueoExtra = await models.InventarioBloqueoLote.create({
+    productoId: mp.id,
+    unidadMedidaId: unidad.id,
+    bodegaId: origen.id,
+    lote: 'NUEVO',
+    fechaVencimiento: '2027-09-01',
+    motivo: 'Validación de catálogo',
+    origen: 'MANUAL',
+    congeladoPorId: usuarioId,
+    congeladoEn: new Date(),
+  });
+  assert.equal(
+    (await solicitudes.catalogos(orden.id, 'ADICIONAL')).lotes.some((l) => l.lote === 'NUEVO'),
+    false,
+  );
+  await bloqueoExtra.update({ estado: 'LIBERADO' });
+  await models.DetalleMovimiento.create({
+    movimientoInventarioId: stockExtra.id,
+    productoId: mp.id,
+    unidadMedidaId: gramos.id,
+    cantidad: 100,
+    lote: 'OTRA-UNIDAD',
+  });
+  assert.equal(
+    (await solicitudes.catalogos(orden.id, 'ADICIONAL')).lotes.some(
+      (l) => l.lote === 'OTRA-UNIDAD',
+    ),
+    false,
+  );
   const datosSolicitud = { ...opcion, tipo: 'ADICIONAL', cantidad: 6, motivo: 'Reposición manual' };
   const solicitar = (datos) =>
     models.sequelize.transaction((transaction) =>
@@ -438,16 +485,23 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
     solicitar({ ...datosSolicitud, fechaVencimiento: '2028-01-01' }),
     /no son válidos/,
   );
-  const rechazada = await solicitar(datosSolicitud);
+  const datosReintento = { ...datosSolicitud, idempotencia: randomUUID() };
+  const rechazada = await solicitar(datosReintento);
+  assert.equal((await solicitar(datosReintento)).id, rechazada.id);
+  await assert.rejects(solicitar({ ...datosReintento, cantidad: 1 }), /clave ya corresponde/);
   await assert.rejects(resolver(rechazada.id, 'RECHAZAR', ''), /obligatoria/);
   await resolver(rechazada.id, 'RECHAZAR', 'No se requiere');
   assert.equal((await solicitudes.obtener(rechazada.id)).estado, 'RECHAZADA');
+  assert.equal((await solicitar(datosReintento)).estado, 'RECHAZADA');
   assert.equal(await models.MovimientoInventario.count(), inventarioAntes);
-  const adicional = await solicitar(datosSolicitud);
+  const datosAdicional = { ...datosSolicitud, idempotencia: randomUUID() };
+  const adicional = await solicitar(datosAdicional);
   const sinReserva = await solicitar(datosSolicitud);
   assert.equal(await models.MovimientoInventario.count(), inventarioAntes);
   assert.equal((await solicitudes.listar({ estado: 'PENDIENTE' })).pendientes, 2);
   await resolver(adicional.id);
+  assert.equal((await solicitar(datosAdicional)).id, adicional.id);
+  assert.equal((await solicitudes.resumenMp(orden))[0].adicional, 6);
   const atendida = await solicitudes.obtener(adicional.id);
   assert.equal(atendida.estado, 'ATENDIDA');
   assert.ok(atendida.movimientoSalidaId && atendida.movimientoEntradaId);
@@ -501,6 +555,11 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   assert.equal(detalleSolicitudes.consumosMp[0].adicionalMp, 6);
   assert.equal(detalleSolicitudes.consumosMp[0].devueltoMp, 2);
   assert.equal(detalleSolicitudes.consumosMp[0].saldoEstimadoPep, 0.5);
+  const resumenActual = (await solicitudes.resumenMp(orden))[0];
+  assert.equal(resumenActual.enviadoInicial, 14);
+  assert.equal(resumenActual.adicional, 6);
+  assert.equal(resumenActual.devuelto, 2);
+  assert.equal(resumenActual.disponiblePep, 0.5);
   assert.equal(
     (await saldosPep(otra)).reduce((total, lote) => total + Number(lote.saldo), 0),
     14,
@@ -570,6 +629,451 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   assert.equal(orden.estado, 'FINALIZADA');
   await assert.rejects(parcial(1), /no tiene producción parcial iniciada/);
   await assert.rejects(migration.down(qi), /existen operaciones/);
+
+  // Una simulación nueva debe sumar bodegas y volver a consultar ajustes y traslados.
+  const multiMp = await crearProducto('MULTI-MP', 'MP');
+  const multiPt = await crearProducto('MULTI-PT', 'PT');
+  const formulaMulti = await models.FormulaProducto.create({ productoTerminadoId: multiPt.id });
+  await models.FormulaComponente.create({
+    formulaProductoId: formulaMulti.id,
+    productoId: multiMp.id,
+    cantidad: 1,
+    unidadMedidaId: unidad.id,
+    orden: 1,
+  });
+  const multi = await models.OrdenProduccion.create({
+    numero: 'OP-MULTI',
+    fecha: '2026-11-28',
+    usuarioId,
+  });
+  await models.OrdenProduccionDetalle.create({
+    ordenProduccionId: multi.id,
+    productoTerminadoId: multiPt.id,
+    cantidad: 10,
+  });
+  const mover = async (tipoDocumento, cantidad, bodegaId, extras = {}) => {
+    const m = await models.MovimientoInventario.create({
+      tipoDocumento,
+      numeroDocumento: randomUUID(),
+      fecha: new Date(),
+      bodegaId,
+      origen: 'TEST',
+      origenId: randomUUID(),
+      usuarioId,
+      ...extras,
+    });
+    await models.DetalleMovimiento.create({
+      movimientoInventarioId: m.id,
+      productoId: multiMp.id,
+      unidadMedidaId: unidad.id,
+      cantidad,
+      lote: 'MULTI',
+      fechaVencimiento: '2028-01-01',
+    });
+    return m;
+  };
+  const simular = () => models.sequelize.transaction((tr) => simularOrden(multi, tr));
+  const necesidad = async () =>
+    models.OrdenProduccionSimulacionDetalle.findOne({
+      include: [
+        {
+          model: models.OrdenProduccionSimulacion,
+          as: 'simulacion',
+          where: { ordenProduccionId: multi.id },
+        },
+      ],
+    });
+  await mover('EN', 4, origen.id);
+  await simular();
+  assert.equal(Number((await necesidad()).cantidadFaltante), 6);
+  await mover('AJN', 8, segundaBodega.id);
+  await mover('AJS', 1, segundaBodega.id);
+  await mover('TRS', 1, segundaBodega.id);
+  await mover('TRN', 1, origen.id);
+  await mover('EN', 100, origen.id, { estado: 'BORRADOR' });
+  await mover('EN', 100, origen.id, { fecha: new Date('2099-01-01') });
+  await simular();
+  const necesidadActual = await necesidad();
+  assert.equal(Number(necesidadActual.cantidadDisponible), 11);
+  assert.equal(Number(necesidadActual.cantidadFaltante), 0);
+  assert.equal(
+    await models.OrdenProduccionSimulacion.count({ where: { ordenProduccionId: multi.id } }),
+    1,
+  );
+  const asignadas = await models.OrdenProduccionSimulacionLote.findAll({
+    where: { detalleSimulacionId: necesidadActual.id },
+  });
+  assert.equal(new Set(asignadas.map((l) => l.bodegaId)).size, 2);
+  const antesMulti = await models.MovimientoInventario.count();
+  await pg.exec(`CREATE FUNCTION fallar_multi() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.origen='OT' AND NEW.bodega_id='${[origen.id, segundaBodega.id].sort()[1]}' THEN RAISE EXCEPTION 'fallo segunda bodega'; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER fallo_multi BEFORE INSERT ON movimientos_inventario FOR EACH ROW EXECUTE FUNCTION fallar_multi();`);
+  await assert.rejects(liberar(multi), /fallo segunda bodega/);
+  assert.equal(await models.MovimientoInventario.count(), antesMulti);
+  await pg.exec(
+    'DROP TRIGGER fallo_multi ON movimientos_inventario; DROP FUNCTION fallar_multi();',
+  );
+  await liberar(multi);
+  await multi.reload();
+  const salidasMulti = await models.MovimientoInventario.findAll({
+    where: { origen: 'OT', origenId: multi.id },
+    include: [{ model: models.DetalleMovimiento, as: 'detalles' }],
+  });
+  assert.equal(salidasMulti.length, 2);
+  assert.equal(
+    salidasMulti.flatMap((m) => m.detalles).reduce((s, d) => s + Number(d.cantidad), 0),
+    10,
+  );
+  assert.equal(Number((await saldosPep(multi))[0].saldo), 10);
+  const controlMulti = await control.obtenerDetalleControl(multi.id);
+  assert.equal(controlMulti.consumosMp[0].enviadoInicial, 10);
+  assert.equal(controlMulti.orden.movimientosSalida.length, 2);
+  const retornos = (await solicitudes.catalogos(multi.id, 'DEVOLUCION')).lotes;
+  assert.equal(new Set(retornos.map((l) => l.bodegaDestinoId)).size, 2);
+  assert.equal((await solicitudes.resumenMp(multi))[0].enviadoInicial, 10);
+  await mover('AJN', 4, segundaBodega.id);
+  const opcionMulti = (await solicitudes.catalogos(multi.id, 'ADICIONAL')).lotes.find(
+    (l) => l.bodegaOrigenId === segundaBodega.id,
+  );
+  const adicionalMulti = await models.sequelize.transaction((tr) =>
+    solicitudes.crear(
+      multi.id,
+      {
+        ...opcionMulti,
+        tipo: 'ADICIONAL',
+        cantidad: 2,
+        motivo: 'Ajuste posterior a simulación',
+        idempotencia: randomUUID(),
+      },
+      usuarioId,
+      tr,
+    ),
+  );
+  await resolver(adicionalMulti.id);
+  assert.equal((await solicitudes.resumenMp(multi))[0].disponiblePep, 12);
+  const vueltaMulti = (await solicitudes.catalogos(multi.id, 'DEVOLUCION')).lotes.find(
+    (l) => l.disponible >= 1,
+  );
+  const devolverMulti = await models.sequelize.transaction((tr) =>
+    solicitudes.crear(
+      multi.id,
+      { ...vueltaMulti, tipo: 'DEVOLUCION', cantidad: 1, motivo: 'Retorno de sobrante' },
+      usuarioId,
+      tr,
+    ),
+  );
+  await resolver(devolverMulti.id);
+  const resumenMulti = (await solicitudes.resumenMp(multi))[0];
+  assert.equal(resumenMulti.adicional, 2);
+  assert.equal(resumenMulti.devuelto, 1);
+  assert.equal(resumenMulti.disponiblePep, 11);
+  assert.equal(
+    Number((await necesidad()).cantidadDisponible),
+    11,
+    'la simulación inicial conserva su cálculo histórico',
+  );
+  const siguiente = await models.OrdenProduccion.create({
+    numero: 'OP-TRAS-DEVOLUCION',
+    fecha: '2026-11-29',
+    usuarioId,
+  });
+  await models.OrdenProduccionDetalle.create({
+    ordenProduccionId: siguiente.id,
+    productoTerminadoId: multiPt.id,
+    cantidad: 10,
+  });
+  const simulacionSiguiente = await models.sequelize.transaction((tr) =>
+    simularOrden(siguiente, tr),
+  );
+  const saldoSiguiente = await models.OrdenProduccionSimulacionDetalle.findOne({
+    where: { simulacionId: simulacionSiguiente.id },
+  });
+  assert.equal(
+    Number(saldoSiguiente.cantidadDisponible),
+    4,
+    'la siguiente OP consulta saldos tras adicionales, devoluciones y ajustes',
+  );
+  assert.equal(Number(saldoSiguiente.cantidadFaltante), 6);
+  await assert.rejects(liberar(multi), /Solo una orden simulada/);
+  await assert.rejects(migrationBodegas.down(qi), /órdenes con salidas de varias bodegas/);
+
+  await t.test(
+    'OS: fórmula, aislamiento OP/OS, ES parciales, vencimiento y consumo posterior en OP',
+    async () => {
+      const base = await crearProducto('BASE-SE', 'MP');
+      const se = await crearProducto('MEZCLA-SE', 'SE');
+      const se2 = await crearProducto('OTRO-SE', 'SE');
+      const ptFinal = await crearProducto('PT-CON-SE', 'PT');
+      const formulaController = require('../controllers/produccion/formula.controller');
+      const guardarFormula = async (productoId, ids) => {
+        let status, body;
+        const res = {
+          status(n) {
+            status = n;
+            return this;
+          },
+          json(b) {
+            body = b;
+            return b;
+          },
+        };
+        await formulaController.guardar(
+          {
+            params: { productoTerminadoId: productoId },
+            body: {
+              componentes: ids.map((id) => ({
+                productoId: id,
+                cantidad: 1,
+                unidadMedidaId: unidad.id,
+              })),
+            },
+          },
+          res,
+          (e) => {
+            throw e;
+          },
+        );
+        return { status, body };
+      };
+      assert.equal((await guardarFormula(se.id, [base.id])).status, 200);
+      assert.equal((await guardarFormula(se2.id, [se.id])).status, 200);
+      assert.equal((await guardarFormula(se.id, [se2.id])).status, 422, 'impide ciclos indirectos');
+      assert.equal((await guardarFormula(se.id, [se.id])).status, 422, 'impide autoconsumo');
+      assert.equal((await guardarFormula(ptFinal.id, [se.id])).status, 200);
+      const stockBase = await models.MovimientoInventario.create({
+        tipoDocumento: 'EN',
+        numeroDocumento: 'BASE-OS',
+        fecha: new Date(),
+        bodegaId: origen.id,
+        origen: 'TEST',
+        origenId: randomUUID(),
+        usuarioId,
+      });
+      await models.DetalleMovimiento.create({
+        movimientoInventarioId: stockBase.id,
+        productoId: base.id,
+        unidadMedidaId: unidad.id,
+        cantidad: 20,
+        lote: 'BASE-LOTE',
+        fechaVencimiento: '2028-06-01',
+      });
+      const crearFabricacion = (tipoOrden, productoId, cantidad) =>
+        models.sequelize.transaction(async (transaction) => {
+          const nueva = await models.OrdenProduccion.create(
+            {
+              numero: await siguienteNumeroOrden(transaction, tipoOrden),
+              tipoOrden,
+              fecha: '2026-11-29',
+              usuarioId,
+            },
+            { transaction },
+          );
+          await reemplazarDetallesOrden(
+            nueva.id,
+            [{ productoTerminadoId: productoId, cantidad }],
+            transaction,
+          );
+          return nueva;
+        });
+      await assert.rejects(crearFabricacion('OP', se.id, 6), /no.*mezclar|solo admite/i);
+      await assert.rejects(crearFabricacion('OS', ptFinal.id, 6), /no.*mezclar|solo admite/i);
+      const os = await crearFabricacion('OS', se.id, 6);
+      assert.match(os.numero, /^OS-/);
+      await assert.rejects(
+        models.OrdenProduccionDetalle.create({
+          ordenProduccionId: os.id,
+          productoTerminadoId: ptFinal.id,
+          cantidad: 1,
+        }),
+        /no se permite mezclar/,
+      );
+      await assert.rejects(os.update({ tipoOrden: 'OP' }), /no se puede cambiar/);
+      await os.reload();
+      await models.sequelize.transaction((tr) => simularOrden(os, tr));
+      await liberar(os);
+      await os.reload();
+      const salidaOs = await models.MovimientoInventario.findByPk(os.movimientoSalidaId);
+      assert.equal(salidaOs.origen, 'OS');
+      await assert.rejects(
+        models.sequelize.transaction((transaction) =>
+          iniciarProduccion({
+            ordenId: os.id,
+            usuarioId,
+            resultados: [{ productoTerminadoId: se.id }],
+            transaction,
+          }),
+        ),
+        /vencimiento/,
+      );
+      await models.sequelize.transaction((transaction) =>
+        iniciarProduccion({
+          ordenId: os.id,
+          usuarioId,
+          resultados: [{ productoTerminadoId: se.id, fechaVencimiento: '2028-01-15' }],
+          transaction,
+        }),
+      );
+      await os.reload();
+      const resultadoSe = await models.ResultadoProduccion.findOne({
+        where: { ordenProduccionId: os.id },
+      });
+      assert.equal(resultadoSe.bodegaDestinoId, origen.id);
+      const parcialSe = (cantidad) =>
+        models.sequelize.transaction((transaction) =>
+          registrarParcial({
+            ordenId: os.id,
+            productoTerminadoId: se.id,
+            cantidad,
+            usuarioId,
+            transaction,
+          }),
+        );
+      const primerEs = await parcialSe(2);
+      const documentoEs = await models.MovimientoInventario.findByPk(primerEs.movimientoEntradaId);
+      assert.equal(documentoEs.tipoDocumento, 'ES');
+      assert.match(documentoEs.numeroDocumento, /^ES-/);
+      assert.equal(documentoEs.bodegaId, origen.id);
+      const datosEs = await models.DetalleMovimiento.findOne({
+        where: { movimientoInventarioId: documentoEs.id },
+      });
+      assert.equal(datosEs.sentido, 'ENTRADA');
+      assert.equal(datosEs.fechaVencimiento, '2028-01-15');
+      assert.equal(datosEs.lote, resultadoSe.lotePt);
+      const catSe = (await solicitudes.catalogos(os.id, 'ADICIONAL')).lotes.find(
+        (l) => l.productoId === base.id,
+      );
+      const extraOs = await models.sequelize.transaction((tr) =>
+        solicitudes.crear(
+          os.id,
+          { ...catSe, tipo: 'ADICIONAL', cantidad: 1, motivo: 'Reposición OS' },
+          usuarioId,
+          tr,
+        ),
+      );
+      await resolver(extraOs.id);
+      const devSe = (await solicitudes.catalogos(os.id, 'DEVOLUCION')).lotes.find(
+        (l) => l.productoId === base.id,
+      );
+      const retornoOs = await models.sequelize.transaction((tr) =>
+        solicitudes.crear(
+          os.id,
+          { ...devSe, tipo: 'DEVOLUCION', cantidad: 1, motivo: 'Retorno OS' },
+          usuarioId,
+          tr,
+        ),
+      );
+      await resolver(retornoOs.id);
+      const segundoEs = await parcialSe(4);
+      assert.equal(
+        (await models.MovimientoInventario.findByPk(segundoEs.movimientoEntradaId)).tipoDocumento,
+        'ES',
+      );
+      const cierreSe = await models.sequelize.transaction((tr) =>
+        control.prepararCierre(os.id, tr),
+      );
+      assert.equal(cierreSe.tipoOrden, 'OS');
+      assert.equal(cierreSe.bodegaDefault.id, origen.id);
+      const antesCierreSe = await models.MovimientoInventario.count();
+      await assert.rejects(
+        models.sequelize.transaction((transaction) =>
+          control.cerrarProduccion({ ordenId: os.id, usuarioId, transaction }),
+        ),
+        /vencimientos/,
+      );
+      await assert.rejects(
+        models.sequelize.transaction((transaction) =>
+          control.cerrarProduccion({
+            ordenId: os.id,
+            usuarioId,
+            resultados: [
+              { resultadoProduccionId: resultadoSe.id, fechaVencimientoFinal: '2028-01-16' },
+            ],
+            transaction,
+          }),
+        ),
+        /vencimientos/,
+      );
+      await models.sequelize.transaction((transaction) =>
+        control.cerrarProduccion({
+          ordenId: os.id,
+          usuarioId,
+          resultados: [
+            { resultadoProduccionId: resultadoSe.id, fechaVencimientoFinal: '2028-01-15' },
+          ],
+          transaction,
+        }),
+      );
+      assert.equal(
+        await models.MovimientoInventario.count(),
+        antesCierreSe,
+        'el cierre no duplica las ES',
+      );
+      await os.reload();
+      assert.equal(os.estado, 'FINALIZADA');
+      const saldoSe = (await obtenerSaldosLotes([se.id])).filter((l) => l.bodegaId === origen.id);
+      assert.equal(
+        saldoSe.reduce((s, l) => s + Number(l.saldo), 0),
+        6,
+      );
+      const opFinal = await crearFabricacion('OP', ptFinal.id, 6);
+      await models.sequelize.transaction((tr) => simularOrden(opFinal, tr));
+      const detalleOpFinal = await models.OrdenProduccionSimulacionDetalle.findOne({
+        include: [
+          {
+            model: models.OrdenProduccionSimulacion,
+            as: 'simulacion',
+            where: { ordenProduccionId: opFinal.id },
+          },
+        ],
+      });
+      assert.equal(Number(detalleOpFinal.cantidadDisponible), 6);
+      assert.equal(Number(detalleOpFinal.cantidadFaltante), 0);
+      await liberar(opFinal);
+      await opFinal.reload();
+      await models.sequelize.transaction((transaction) =>
+        iniciarProduccion({
+          ordenId: opFinal.id,
+          usuarioId,
+          resultados: [{ productoTerminadoId: ptFinal.id, fechaVencimiento: '2028-02-01' }],
+          transaction,
+        }),
+      );
+      const parcialFinal = await models.sequelize.transaction((transaction) =>
+        registrarParcial({
+          ordenId: opFinal.id,
+          productoTerminadoId: ptFinal.id,
+          cantidad: 6,
+          usuarioId,
+          transaction,
+        }),
+      );
+      const entradaFinal = await models.MovimientoInventario.findByPk(
+        parcialFinal.movimientoEntradaId,
+      );
+      assert.equal(entradaFinal.tipoDocumento, 'EN');
+      assert.equal(entradaFinal.bodegaId, destino.id);
+      assert.notEqual(
+        resultadoSe.lotePt,
+        (await models.ResultadoProduccion.findOne({ where: { ordenProduccionId: opFinal.id } }))
+          .lotePt,
+      );
+      await assert.rejects(migrationSe.down(qi), /No se puede revertir/);
+      // El contexto de informes enlaza la OS de origen con la OP que consumió su lote.
+      await pg.exec(`CREATE TABLE IF NOT EXISTS pedidos_venta(id uuid,numero text);
+      CREATE TABLE IF NOT EXISTS pedido_venta_detalle(id uuid,pedido_venta_id uuid,producto_id uuid,despachos jsonb);
+      CREATE TABLE IF NOT EXISTS recepciones(id uuid,numero text);
+      CREATE TABLE IF NOT EXISTS inspecciones(id uuid,orden_produccion_id uuid,producto_id uuid,lote text);`);
+      const contexto = require('../services/reportes/trazabilidad-contexto');
+      const vinculadas = await models.sequelize.query(
+        contexto + ' SELECT numero FROM ordenes ORDER BY numero',
+        {
+          replacements: { tipo: 'ot', valor: opFinal.numero, producto: '', lote: '' },
+          type: require('sequelize').QueryTypes.SELECT,
+        },
+      );
+      assert.deepEqual(vinculadas.map((x) => x.numero).sort(), [os.numero, opFinal.numero].sort());
+    },
+  );
 });
 
 test('solicitudes: PCC no puede resolver sin el permiso de la primera salida MP', () => {

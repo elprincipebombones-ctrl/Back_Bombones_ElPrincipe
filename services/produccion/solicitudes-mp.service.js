@@ -12,6 +12,7 @@ const {
 } = require('../../models');
 const { resolverBodegaPep } = require('./bodega-pep.service');
 const { crearMovimiento, saldosPep } = require('./produccion-parcial.service');
+const { origenOrden } = require('./tipos-orden');
 
 const error = (message, status = 422, details = null) =>
   Object.assign(new Error(message), { status, details });
@@ -60,7 +61,8 @@ const productosPermitidos = (orden, transaction) =>
   SELECT DISTINCT p.id
   FROM productos p
   WHERE p.estado = true AND p.tipo_producto <> 'PT' AND (
-    p.id IN (SELECT producto_id FROM detalle_movimiento WHERE movimiento_inventario_id = :salida)
+    p.id IN (SELECT d.producto_id FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
+      WHERE (m.id=:salida OR (m.origen IN ('OT','OS') AND m.origen_id=:ordenId AND m.tipo_documento='SA')) AND m.estado='APLICADO')
     OR EXISTS (
       SELECT 1 FROM ordenes_produccion_detalle od
       JOIN formula_producto f ON f.producto_terminado_id = od.producto_terminado_id AND f.activo = true
@@ -79,10 +81,11 @@ const stockLotes = async (productoIds, transaction) => {
   return consulta(
     `SELECT d.producto_id AS "productoId", p.nombre AS producto, p.codigo AS "productoCodigo",
     d.unidad_medida_id AS "unidadMedidaId", u.simbolo AS unidad,
+    p.unidad_medida_id AS "unidadBaseId",
     COALESCE(d.lote, d.lote_proveedor) AS lote, d.fecha_vencimiento::text AS "fechaVencimiento",
     m.bodega_id AS "bodegaId", b.nombre AS bodega, b.codigo AS "bodegaCodigo",
     SUM(d.cantidad * CASE
-      WHEN m.tipo_documento IN ('EN', 'AJN', 'TRN') THEN 1
+      WHEN m.tipo_documento IN ('EN', 'ES', 'AJN', 'TRN') THEN 1
       WHEN m.tipo_documento IN ('SA', 'AJS', 'TRS') THEN -1
       WHEN d.sentido = 'ENTRADA' THEN 1 WHEN d.sentido = 'SALIDA' THEN -1 ELSE 0 END) AS saldo
     FROM detalle_movimiento d
@@ -90,10 +93,16 @@ const stockLotes = async (productoIds, transaction) => {
     JOIN productos p ON p.id = d.producto_id
     JOIN unidades_medida u ON u.id = d.unidad_medida_id
     JOIN bodegas b ON b.id = m.bodega_id
+    LEFT JOIN inventario_bloqueos_lote ib ON ib.producto_id=d.producto_id AND ib.bodega_id=m.bodega_id
+      AND ib.unidad_medida_id=d.unidad_medida_id AND ib.lote IS NOT DISTINCT FROM COALESCE(d.lote,d.lote_proveedor)
+      AND ib.fecha_vencimiento IS NOT DISTINCT FROM d.fecha_vencimiento AND ib.estado='CONGELADO'
     WHERE m.estado = 'APLICADO' AND b.estado = true AND d.producto_id IN (:productoIds)
       AND m.fecha <= clock_timestamp()
-    GROUP BY d.producto_id, p.nombre, p.codigo, d.unidad_medida_id, u.simbolo,
+      AND ib.id IS NULL
+    GROUP BY d.producto_id, p.nombre, p.codigo, p.unidad_medida_id, d.unidad_medida_id, u.simbolo,
       COALESCE(d.lote, d.lote_proveedor), d.fecha_vencimiento, m.bodega_id, b.nombre, b.codigo
+    HAVING COUNT(*) FILTER (WHERE m.tipo_documento NOT IN ('EN','ES','SA','AJN','AJS','TRN','TRS')
+      AND (d.sentido IS NULL OR d.sentido NOT IN ('ENTRADA','SALIDA'))) = 0
     ORDER BY d.fecha_vencimiento ASC NULLS LAST, COALESCE(d.lote, d.lote_proveedor), m.bodega_id`,
     { productoIds },
     transaction,
@@ -103,7 +112,12 @@ const stockLotes = async (productoIds, transaction) => {
 const lotesAdicionales = async (orden, pep, transaction) => {
   const ids = (await productosPermitidos(orden, transaction)).map((p) => p.id);
   return (await stockLotes(ids, transaction))
-    .filter((lote) => lote.bodegaId !== pep.id && Number(lote.saldo) > 0)
+    .filter(
+      (lote) =>
+        lote.bodegaId !== pep.id &&
+        lote.unidadMedidaId === lote.unidadBaseId &&
+        Number(lote.saldo) > 0,
+    )
     .map((lote) => ({
       ...lote,
       disponible: redondear(lote.saldo),
@@ -139,7 +153,7 @@ const lotesDevolucion = async (orden, pep, transaction) => {
     SELECT d.producto_id, d.unidad_medida_id, COALESCE(d.lote, d.lote_proveedor) AS lote,
       d.fecha_vencimiento, m.bodega_id AS bodega_id, d.cantidad, m.fecha
     FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id = d.movimiento_inventario_id
-    WHERE m.id = :salida AND m.estado = 'APLICADO'
+    WHERE (m.id = :salida OR (m.origen IN ('OT','OS') AND m.origen_id=:ordenId AND m.tipo_documento='SA')) AND m.estado = 'APLICADO'
     UNION ALL
     SELECT producto_id, unidad_medida_id, lote, fecha_vencimiento, bodega_origen_id, cantidad, fecha_aprobacion
     FROM solicitudes_movimiento_ot WHERE orden_produccion_id = :ordenId AND tipo = 'ADICIONAL' AND estado = 'ATENDIDA'
@@ -270,10 +284,38 @@ const validarDatos = async (orden, datos, transaction) => {
 
 const crear = async (ordenId, datos, usuarioId, transaction) => {
   const orden = await obtenerOrden(ordenId, transaction, true);
+  if (datos.idempotencia) {
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        datos.idempotencia,
+      )
+    )
+      throw error('La clave del reintento no es válida');
+    await sequelize.query('SELECT pg_advisory_xact_lock(hashtextextended(:claveSolicitud, 0))', {
+      replacements: { claveSolicitud: `solicitud-mp:${datos.idempotencia}` },
+      transaction,
+    });
+    const anterior = await SolicitudMovimientoOt.findByPk(datos.idempotencia, { transaction });
+    if (anterior) {
+      const campos = ['tipo', 'productoId', 'unidadMedidaId', 'bodegaOrigenId', 'bodegaDestinoId'];
+      const coincide =
+        anterior.ordenProduccionId === ordenId &&
+        anterior.usuarioSolicitaId === usuarioId &&
+        campos.every((c) => anterior[c] === datos[c]) &&
+        (anterior.lote || null) === (datos.lote || null) &&
+        (anterior.fechaVencimiento || null) === (datos.fechaVencimiento || null) &&
+        Number(anterior.cantidad) === Number(datos.cantidad) &&
+        anterior.motivo === texto(datos.motivo);
+      if (!coincide)
+        throw error('Esta clave ya corresponde a otra solicitud. Actualiza el formulario.', 409);
+      return anterior;
+    }
+  }
   const valores = await validarDatos(orden, datos, transaction);
   return SolicitudMovimientoOt.create(
     {
       ...valores,
+      ...(datos.idempotencia ? { id: datos.idempotencia } : {}),
       ordenProduccionId: orden.id,
       estado: 'PENDIENTE',
       usuarioSolicitaId: usuarioId,
@@ -365,7 +407,7 @@ const resolver = async (id, accion, observacion, usuarioId, transaction) => {
     throw error('Las bodegas deben existir y estar activas', 409);
   const datos = await validarDatos(orden, solicitud.toJSON(), transaction);
   const comun = {
-    origen: solicitud.tipo === 'ADICIONAL' ? 'OT_MP_ADICIONAL' : 'OT_MP_DEVOLUCION',
+    origen: `${origenOrden(orden)}_MP_${solicitud.tipo === 'ADICIONAL' ? 'ADICIONAL' : 'DEVOLUCION'}`,
     origenId: solicitud.id,
     usuarioId,
     transaction,
@@ -393,4 +435,47 @@ const resolver = async (id, accion, observacion, usuarioId, transaction) => {
   return solicitud;
 };
 
-module.exports = { catalogos, crear, obtener, listar, resolver, lotesDevolucion };
+// La simulación es el plan inicial. Los movimientos ejecutados determinan el saldo operativo.
+const resumenMp = async (orden, transaction) => {
+  if (!orden.movimientoPepId) return [];
+  const filas = await consulta(
+    `WITH envios AS (
+    SELECT d.producto_id, d.unidad_medida_id, d.cantidad AS inicial, 0::numeric AS adicional, 0::numeric AS devuelto
+    FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
+    WHERE m.estado='APLICADO' AND (m.id=:salida OR (m.origen IN ('OT','OS') AND m.tipo_documento='SA' AND m.origen_id=:ordenId))
+    UNION ALL
+    SELECT producto_id, unidad_medida_id, 0, CASE WHEN tipo='ADICIONAL' THEN cantidad ELSE 0 END,
+      CASE WHEN tipo='DEVOLUCION' THEN cantidad ELSE 0 END
+    FROM solicitudes_movimiento_ot WHERE orden_produccion_id=:ordenId AND estado='ATENDIDA'
+  ) SELECT e.producto_id AS "productoId", p.codigo, p.nombre, e.unidad_medida_id AS "unidadMedidaId",
+      u.simbolo AS unidad, SUM(e.inicial) AS "enviadoInicial", SUM(e.adicional) AS adicional, SUM(e.devuelto) AS devuelto
+    FROM envios e JOIN productos p ON p.id=e.producto_id JOIN unidades_medida u ON u.id=e.unidad_medida_id
+    GROUP BY e.producto_id,p.codigo,p.nombre,e.unidad_medida_id,u.simbolo ORDER BY p.nombre,p.codigo`,
+    { salida: orden.movimientoSalidaId, ordenId: orden.id },
+    transaction,
+  );
+  const saldos = await saldosPep(orden, transaction);
+  const mermas = await MermaProduccion.findAll({
+    where: { ordenProduccionId: orden.id, tipoMerma: 'MP' },
+    transaction,
+  });
+  return filas.map((f) => ({
+    ...f,
+    enviadoInicial: Number(f.enviadoInicial),
+    adicional: Number(f.adicional),
+    devuelto: Number(f.devuelto),
+    disponiblePep: Math.max(
+      0,
+      redondear(
+        saldos
+          .filter((l) => l.productoId === f.productoId && l.unidadMedidaId === f.unidadMedidaId)
+          .reduce((s, l) => s + Number(l.saldo), 0) -
+          mermas
+            .filter((m) => m.productoId === f.productoId && m.unidadMedidaId === f.unidadMedidaId)
+            .reduce((s, m) => s + Number(m.cantidad), 0),
+      ),
+    ),
+  }));
+};
+
+module.exports = { catalogos, crear, obtener, listar, resolver, lotesDevolucion, resumenMp };

@@ -36,7 +36,15 @@ router.get('/catalogos', async (_req, res, next) => {
         order: [['nombre', 'ASC']],
       }),
       CategoriaProducto.findAll({
-        attributes: ['id', 'codigo', 'nombre', 'clasificacionMp', 'estado'],
+        attributes: [
+          'id',
+          'codigo',
+          'nombre',
+          'clasificacionMp',
+          'requiereLote',
+          'requiereFechaVencimiento',
+          'estado',
+        ],
         order: [['nombre', 'ASC']],
       }),
       UnidadMedida.findAll({

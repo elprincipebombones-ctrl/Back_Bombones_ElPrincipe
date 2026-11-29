@@ -20,6 +20,7 @@ const { CODIGO_BODEGA_PEP, resolverBodegaPep } = require('./bodega-pep.service')
 const { crearMovimiento } = require('./produccion-parcial.service');
 const { normalizarCantidad } = require('./conversion-unidad.service');
 const { verificarDisponible } = require('../inventario/bloqueos.service');
+const { tipoFabricado, origenOrden } = require('./tipos-orden');
 
 class OrdenProduccionError extends Error {
   constructor(message, status = 422) {
@@ -30,12 +31,15 @@ class OrdenProduccionError extends Error {
 
 const redondear = (valor) => Number(Number(valor).toFixed(6));
 
-const siguienteNumeroOrden = async (transaction) => {
+const siguienteNumeroOrden = async (transaction, tipo = 'OP') => {
+  if (!['OP', 'OS'].includes(tipo)) throw new OrdenProduccionError('El tipo debe ser OP u OS');
+  const secuencia =
+    tipo === 'OS' ? 'ordenes_semielaborados_numero_seq' : 'ordenes_produccion_numero_seq';
   const [resultado] = await sequelize.query(
-    `SELECT nextval('ordenes_produccion_numero_seq')::bigint AS consecutivo`,
+    `SELECT nextval('${secuencia}')::bigint AS consecutivo`,
     { transaction, type: QueryTypes.SELECT },
   );
-  return `OP-${String(resultado.consecutivo).padStart(6, '0')}`;
+  return `${tipo}-${String(resultado.consecutivo).padStart(6, '0')}`;
 };
 
 const siguienteNumeroSalida = async (transaction) => {
@@ -46,7 +50,7 @@ const siguienteNumeroSalida = async (transaction) => {
   return `SA-${String(resultado.consecutivo).padStart(6, '0')}`;
 };
 
-const validarDetallesOrden = async (detalles, transaction) => {
+const validarDetallesOrden = async (detalles, transaction, orden = {}) => {
   if (!Array.isArray(detalles) || detalles.length === 0) {
     throw new OrdenProduccionError('La orden debe incluir al menos un producto terminado');
   }
@@ -58,16 +62,19 @@ const validarDetallesOrden = async (detalles, transaction) => {
     throw new OrdenProduccionError('Todas las cantidades deben ser mayores que cero');
   }
   const productos = await Producto.findAll({
-    where: { id: { [Op.in]: ids }, tipoProducto: 'PT', estado: true },
+    where: { id: { [Op.in]: ids }, tipoProducto: tipoFabricado(orden), estado: true },
     transaction,
   });
   if (productos.length !== ids.length) {
-    throw new OrdenProduccionError('Todos los productos de la orden deben ser PT activos');
+    throw new OrdenProduccionError(
+      `La ${orden.tipoOrden || 'OP'} solo admite productos ${tipoFabricado(orden)} activos. No se pueden mezclar PT y SE.`,
+    );
   }
 };
 
 const reemplazarDetallesOrden = async (ordenId, detalles, transaction) => {
-  await validarDetallesOrden(detalles, transaction);
+  const orden = await OrdenProduccion.findByPk(ordenId, { transaction });
+  await validarDetallesOrden(detalles, transaction, orden);
   await OrdenProduccionDetalle.destroy({ where: { ordenProduccionId: ordenId }, transaction });
   await OrdenProduccionDetalle.bulkCreate(
     detalles.map((detalle) => ({
@@ -82,8 +89,7 @@ const reemplazarDetallesOrden = async (ordenId, detalles, transaction) => {
 const obtenerSaldosLotes = async (productoIds, transaction) => {
   if (!productoIds.length) return [];
 
-  // AJ no registra si es entrada o salida y TR no identifica bodega origen/destino.
-  // Se excluyen hasta que el modelo de inventario defina esos efectos sin ambigüedad.
+  // Usa los mismos efectos que inventario y vuelve a leerlos en cada simulación.
   return sequelize.query(
     `SELECT
        d.producto_id AS "productoId",
@@ -95,8 +101,10 @@ const obtenerSaldosLotes = async (productoIds, transaction) => {
        b.nombre AS "bodegaNombre",
        d.fecha_vencimiento AS "fechaVencimiento",
        SUM(CASE
-         WHEN m.tipo_documento = 'EN' THEN d.cantidad
-         WHEN m.tipo_documento = 'SA' THEN -d.cantidad
+         WHEN m.tipo_documento IN ('EN', 'ES', 'AJN', 'TRN') THEN d.cantidad
+         WHEN m.tipo_documento IN ('SA', 'AJS', 'TRS') THEN -d.cantidad
+         WHEN d.sentido = 'ENTRADA' THEN d.cantidad
+         WHEN d.sentido = 'SALIDA' THEN -d.cantidad
          ELSE 0
        END)::numeric AS saldo
      FROM detalle_movimiento d
@@ -111,16 +119,21 @@ const obtenerSaldosLotes = async (productoIds, transaction) => {
      WHERE d.producto_id IN (:productoIds)
        AND b.codigo <> :codigoPep
        AND m.estado = 'APLICADO'
-       AND m.tipo_documento IN ('EN', 'SA')
+       AND m.fecha <= clock_timestamp() AND b.estado = true
+       AND d.unidad_medida_id = p.unidad_medida_id
        AND ib.id IS NULL
      GROUP BY d.producto_id, p.codigo, p.nombre, COALESCE(d.lote, d.lote_proveedor),
               m.bodega_id, b.codigo, b.nombre, d.fecha_vencimiento
      HAVING SUM(CASE
-       WHEN m.tipo_documento = 'EN' THEN d.cantidad
-       WHEN m.tipo_documento = 'SA' THEN -d.cantidad
+       WHEN m.tipo_documento IN ('EN', 'ES', 'AJN', 'TRN') THEN d.cantidad
+       WHEN m.tipo_documento IN ('SA', 'AJS', 'TRS') THEN -d.cantidad
+       WHEN d.sentido = 'ENTRADA' THEN d.cantidad
+       WHEN d.sentido = 'SALIDA' THEN -d.cantidad
        ELSE 0
      END) > 0
-     ORDER BY d.fecha_vencimiento ASC NULLS LAST, COALESCE(d.lote, d.lote_proveedor) ASC`,
+       AND COUNT(*) FILTER (WHERE m.tipo_documento NOT IN ('EN','ES','SA','AJN','AJS','TRN','TRS')
+         AND (d.sentido IS NULL OR d.sentido NOT IN ('ENTRADA','SALIDA'))) = 0
+     ORDER BY d.fecha_vencimiento ASC NULLS LAST, COALESCE(d.lote, d.lote_proveedor) ASC, m.bodega_id`,
     {
       replacements: { productoIds, codigoPep: CODIGO_BODEGA_PEP },
       transaction,
@@ -143,9 +156,13 @@ const ordenarFefo = (lotes, productosPorId = new Map()) =>
     const termicaA = prioridadTermica(productosPorId.get(a.productoId) || {});
     const termicaB = prioridadTermica(productosPorId.get(b.productoId) || {});
     if (termicaA !== termicaB) return termicaA - termicaB;
-    const fecha = fechaOrdenable(a.fechaVencimiento) - fechaOrdenable(b.fechaVencimiento);
-    if (fecha !== 0) return fecha;
-    return String(a.lote || '').localeCompare(String(b.lote || ''));
+    const fechaA = fechaOrdenable(a.fechaVencimiento),
+      fechaB = fechaOrdenable(b.fechaVencimiento);
+    if (fechaA !== fechaB) return fechaA < fechaB ? -1 : 1;
+    return (
+      String(a.lote || '').localeCompare(String(b.lote || '')) ||
+      String(a.bodegaId || '').localeCompare(String(b.bodegaId || ''))
+    );
   });
 
 const asignarLotes = (lotes, cantidadRequerida) => {
@@ -287,6 +304,11 @@ const cargarComponentesConsolidados = async (ordenId, transaction) => {
 };
 
 const simularOrden = async (orden, transaction) => {
+  const lineas = await OrdenProduccionDetalle.findAll({
+    where: { ordenProduccionId: orden.id },
+    transaction,
+  });
+  await validarDetallesOrden(lineas, transaction, orden);
   const componentes = await cargarComponentesConsolidados(orden.id, transaction);
   const productosIds = [
     ...new Set(
@@ -466,7 +488,7 @@ const confirmarSalidaMp = async (orden, usuarioId, transaction) => {
     throw new OrdenProduccionError('Esta orden ya tiene una salida de materias primas', 409);
   }
   const movimientoExistente = await MovimientoInventario.findOne({
-    where: { origen: 'OT', origenId: orden.id },
+    where: { origen: origenOrden(orden), origenId: orden.id },
     transaction,
   });
   if (movimientoExistente) {
@@ -542,14 +564,6 @@ const confirmarSalidaMp = async (orden, usuarioId, transaction) => {
     throw new OrdenProduccionError('La simulación no tiene lotes seleccionados', 409);
   }
 
-  const bodegas = new Set(asignaciones.map((asignacion) => asignacion.bodegaId));
-  if (bodegas.size !== 1) {
-    throw new OrdenProduccionError(
-      'La salida contiene lotes de varias bodegas. Seleccione lotes de una misma bodega antes de confirmar.',
-      409,
-    );
-  }
-
   const consolidadas = new Map();
   asignaciones.forEach((asignacion) => {
     const clave = claveLote(asignacion);
@@ -605,37 +619,43 @@ const confirmarSalidaMp = async (orden, usuarioId, transaction) => {
 
   const pep = await resolverBodegaPep(transaction);
   const fechaSalida = new Date();
-  const movimiento = await MovimientoInventario.create(
-    {
-      tipoDocumento: 'SA',
-      numeroDocumento: await siguienteNumeroSalida(transaction),
-      fecha: fechaSalida,
-      bodegaId: salidas[0].bodegaId,
-      estado: 'APLICADO',
-      origen: 'OT',
-      origenId: orden.id,
-      usuarioId,
-      observaciones: `Salida de materias primas confirmada desde la OT ${orden.numero}`,
-    },
-    { transaction },
-  );
-  await DetalleMovimiento.bulkCreate(
-    salidas.map((salida) => ({
-      movimientoInventarioId: movimiento.id,
-      productoId: salida.productoId,
-      unidadMedidaId: salida.unidadMedidaId,
-      cantidad: salida.cantidad,
-      lote: salida.lote,
-      loteProveedor: salida.lote,
-      fechaVencimiento: salida.fechaVencimiento,
-      observaciones: `Consumo para la OT ${orden.numero}`,
-    })),
-    { transaction },
-  );
+  const movimientos = [];
+  for (const bodegaId of [...new Set(salidas.map((s) => s.bodegaId))].sort()) {
+    const movimiento = await MovimientoInventario.create(
+      {
+        tipoDocumento: 'SA',
+        numeroDocumento: await siguienteNumeroSalida(transaction),
+        fecha: fechaSalida,
+        bodegaId,
+        estado: 'APLICADO',
+        origen: origenOrden(orden),
+        origenId: orden.id,
+        usuarioId,
+        observaciones: `Salida de materias primas confirmada desde la OT ${orden.numero}`,
+      },
+      { transaction },
+    );
+    await DetalleMovimiento.bulkCreate(
+      salidas
+        .filter((s) => s.bodegaId === bodegaId)
+        .map((salida) => ({
+          movimientoInventarioId: movimiento.id,
+          productoId: salida.productoId,
+          unidadMedidaId: salida.unidadMedidaId,
+          cantidad: salida.cantidad,
+          lote: salida.lote,
+          loteProveedor: salida.lote,
+          fechaVencimiento: salida.fechaVencimiento,
+          observaciones: `Consumo para la OT ${orden.numero}`,
+        })),
+      { transaction },
+    );
+    movimientos.push(movimiento);
+  }
   const entradaPep = await crearMovimiento({
     tipo: 'EN',
     bodegaId: pep.id,
-    origen: 'OT_PEP',
+    origen: `${origenOrden(orden)}_PEP`,
     origenId: orden.id,
     usuarioId,
     detalles: salidas.map((salida) => ({
@@ -651,14 +671,14 @@ const confirmarSalidaMp = async (orden, usuarioId, transaction) => {
   await orden.update(
     {
       movimientoPepId: entradaPep.id,
-      movimientoSalidaId: movimiento.id,
+      movimientoSalidaId: movimientos[0].id,
       fechaSalidaMp: fechaSalida,
       usuarioSalidaMpId: usuarioId,
       estado: 'LISTA_PRODUCCION',
     },
     { transaction },
   );
-  return movimiento;
+  return movimientos[0];
 };
 
 module.exports = {

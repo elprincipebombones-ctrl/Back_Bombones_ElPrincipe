@@ -26,6 +26,7 @@ const {
   siguienteNumeroOrden,
   simularOrden,
 } = require('../../services/produccion/orden-produccion.service');
+const { resumenMp } = require('../../services/produccion/solicitudes-mp.service');
 
 const includeOrden = [
   { model: Usuario, as: 'usuario', attributes: ['id', 'nombre', 'correo'] },
@@ -46,6 +47,15 @@ const includeOrden = [
     as: 'movimientoSalida',
     attributes: ['id', 'numeroDocumento', 'fecha', 'estado', 'observaciones'],
     required: false,
+  },
+  {
+    model: MovimientoInventario,
+    as: 'movimientosSalida',
+    required: false,
+    separate: true,
+    attributes: ['id', 'numeroDocumento', 'fecha', 'estado', 'observaciones', 'bodegaId'],
+    include: [{ model: Bodega, as: 'bodega' }],
+    order: [['numeroDocumento', 'ASC']],
   },
   {
     model: OrdenProduccionDetalle,
@@ -88,8 +98,8 @@ const includeOrden = [
   },
 ];
 
-const obtenerCompleta = (id, transaction) =>
-  OrdenProduccion.findByPk(id, {
+const obtenerCompleta = async (id, transaction) => {
+  const orden = await OrdenProduccion.findByPk(id, {
     include: includeOrden,
     order: [
       [{ model: OrdenProduccionDetalle, as: 'detalles' }, 'createdAt', 'ASC'],
@@ -109,6 +119,9 @@ const obtenerCompleta = (id, transaction) =>
     ],
     transaction,
   });
+  if (orden?.movimientoPepId) orden.setDataValue('resumenMp', await resumenMp(orden, transaction));
+  return orden;
+};
 
 const fechaBogota = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
@@ -123,7 +136,7 @@ const manejarError = (error, res, next) => {
 exports.catalogos = async (_req, res, next) => {
   try {
     const productos = await Producto.findAll({
-      where: { tipoProducto: 'PT', estado: true },
+      where: { tipoProducto: { [Op.in]: ['PT', 'SE'] }, estado: true },
       include: [
         { model: UnidadMedida, as: 'unidadMedida' },
         {
@@ -142,6 +155,7 @@ exports.catalogos = async (_req, res, next) => {
         id: producto.id,
         codigo: producto.codigo,
         nombre: producto.nombre,
+        tipoProducto: producto.tipoProducto,
         unidadMedida: producto.unidadMedida,
         tieneFormula: producto.formulas.length > 0,
       })),
@@ -154,6 +168,7 @@ exports.catalogos = async (_req, res, next) => {
 exports.listar = async (req, res, next) => {
   try {
     const where = {
+      ...(req.query.tipoOrden ? { tipoOrden: req.query.tipoOrden } : {}),
       ...(req.query.estado === 'TODAS'
         ? {}
         : {
@@ -229,7 +244,8 @@ exports.crear = async (req, res, next) => {
     const orden = await sequelize.transaction(async (transaction) => {
       const nueva = await OrdenProduccion.create(
         {
-          numero: await siguienteNumeroOrden(transaction),
+          numero: await siguienteNumeroOrden(transaction, req.body.tipoOrden || 'OP'),
+          tipoOrden: req.body.tipoOrden || 'OP',
           fecha: fechaBogota(),
           usuarioId: req.usuario.id,
           estado: 'BORRADOR',
@@ -257,6 +273,8 @@ exports.actualizar = async (req, res, next) => {
       if (orden.estado !== 'BORRADOR') {
         throw new OrdenProduccionError('Solo se pueden modificar órdenes en borrador', 409);
       }
+      if (req.body.tipoOrden && req.body.tipoOrden !== orden.tipoOrden)
+        throw new OrdenProduccionError('El tipo OP/OS de una orden no se puede cambiar', 409);
       await reemplazarDetallesOrden(orden.id, req.body.detalles, transaction);
       await orden.update(
         { observaciones: req.body.observaciones?.trim() || null },
@@ -397,7 +415,7 @@ exports.cancelar = async (req, res, next) => {
       const salidaExistente = await MovimientoInventario.findOne({
         where: {
           tipoDocumento: 'SA',
-          origen: 'OT',
+          origen: orden.tipoOrden === 'OS' ? 'OS' : 'OT',
           origenId: orden.id,
         },
         attributes: ['id'],

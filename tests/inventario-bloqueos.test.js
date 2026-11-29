@@ -19,7 +19,8 @@ async function entorno(t) {
         for (const item of Array.isArray(result) ? result : [result]) {
           item.rowCount = item.affectedRows;
           for (const row of item.rows || [])
-            if (Array.isArray(row.column_names)) row.column_names = `{${row.column_names.join(',')}}`;
+            if (Array.isArray(row.column_names))
+              row.column_names = `{${row.column_names.join(',')}}`;
         }
         callback(null, result);
       }, callback);
@@ -35,7 +36,7 @@ async function entorno(t) {
     CREATE TABLE role_permissions(rol_id uuid,permiso_id uuid,PRIMARY KEY(rol_id,permiso_id));
     CREATE TABLE categorias_productos(id uuid PRIMARY KEY,codigo text,nombre text);
     CREATE TABLE productos(id uuid PRIMARY KEY,codigo text,nombre text,categoria_producto_id uuid,unidad_medida_id uuid,estado boolean DEFAULT true,tipo_producto text DEFAULT 'MP');
-    CREATE TABLE bodegas(id uuid PRIMARY KEY,codigo text,nombre text,tipo text,descripcion text,direccion text,responsable_id uuid,estado boolean DEFAULT true,es_bodega_pt_default boolean DEFAULT false,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+    CREATE TABLE bodegas(id uuid PRIMARY KEY,codigo text,nombre text,tipo text,descripcion text,direccion text,responsable_id uuid,estado boolean DEFAULT true,es_bodega_pt_default boolean DEFAULT false,es_bodega_se_default boolean DEFAULT false,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
     CREATE TABLE unidades_medida(id uuid PRIMARY KEY,codigo text,nombre text,simbolo text,estado boolean DEFAULT true);
     CREATE TABLE inspecciones(id uuid PRIMARY KEY);
     CREATE TABLE acciones_correctivas(id uuid PRIMARY KEY);
@@ -106,8 +107,14 @@ test('rechaza existencia inexistente y no crea bloqueo ni auditoría', async (t)
     bloqueos.congelar({ ...clave(), lote: 'NO-EXISTE', motivo: 'No aplica' }, id(2)),
     (error) => error.status === 404,
   );
-  assert.equal((await pg.query('SELECT count(*)::int n FROM inventario_bloqueos_lote')).rows[0].n, 0);
-  assert.equal((await pg.query('SELECT count(*)::int n FROM inventario_eventos_auditoria')).rows[0].n, 0);
+  assert.equal(
+    (await pg.query('SELECT count(*)::int n FROM inventario_bloqueos_lote')).rows[0].n,
+    0,
+  );
+  assert.equal(
+    (await pg.query('SELECT count(*)::int n FROM inventario_eventos_auditoria')).rows[0].n,
+    0,
+  );
 });
 
 test('verificación de uso responde 409, detalla el bloqueo y audita el intento', async (t) => {
@@ -120,11 +127,15 @@ test('verificación de uso responde 409, detalla el bloqueo y audita el intento'
       error.errors?.codigo === 'EXISTENCIA_CONGELADA' &&
       error.errors?.bloqueoId === creado.id,
   );
-  const eventos = (await pg.query('SELECT evento,usuario_id FROM inventario_eventos_auditoria ORDER BY ocurrido_en')).rows;
-  assert.deepEqual(eventos.map((e) => e.evento), [
-    'INVENTARIO_EXISTENCIA_CONGELADA',
-    'INTENTO_USO_EXISTENCIA_CONGELADA',
-  ]);
+  const eventos = (
+    await pg.query(
+      'SELECT evento,usuario_id FROM inventario_eventos_auditoria ORDER BY ocurrido_en',
+    )
+  ).rows;
+  assert.deepEqual(
+    eventos.map((e) => e.evento),
+    ['INVENTARIO_EXISTENCIA_CONGELADA', 'INTENTO_USO_EXISTENCIA_CONGELADA'],
+  );
   assert.equal(eventos[1].usuario_id, id(3));
 });
 
@@ -142,18 +153,33 @@ test('libera explícitamente, conserva historial y permite volver a congelar', a
   assert.notEqual(nuevo.id, creado.id);
   const historial = await bloqueos.listar({ productoId: id(6) }, true);
   assert.equal(historial.total, 2);
-  assert.deepEqual(new Set(historial.filas.map((b) => b.estado)), new Set(['CONGELADO', 'LIBERADO']));
-  assert.equal((await pg.query('SELECT count(*)::int n FROM inventario_eventos_auditoria')).rows[0].n, 3);
+  assert.deepEqual(
+    new Set(historial.filas.map((b) => b.estado)),
+    new Set(['CONGELADO', 'LIBERADO']),
+  );
+  assert.equal(
+    (await pg.query('SELECT count(*)::int n FROM inventario_eventos_auditoria')).rows[0].n,
+    3,
+  );
 });
 
 test('el índice parcial protege la integridad aunque se omita el servicio', async (t) => {
   const pg = await entorno(t);
   await bloqueos.congelar({ ...clave(), motivo: 'Solicitud A' }, id(2));
   await assert.rejects(
-    pg.query(`INSERT INTO inventario_bloqueos_lote
+    pg.query(
+      `INSERT INTO inventario_bloqueos_lote
       (producto_id,bodega_id,unidad_medida_id,lote,fecha_vencimiento,estado,motivo,congelado_por_id,congelado_en,created_at,updated_at)
       VALUES($1,$2,$3,NULL,NULL,'CONGELADO','Solicitud directa',$4,now(),now(),now())`,
-    [id(6), id(7), id(5), id(3)]),
+      [id(6), id(7), id(5), id(3)],
+    ),
   );
-  assert.equal((await pg.query("SELECT count(*)::int n FROM inventario_bloqueos_lote WHERE estado='CONGELADO'")).rows[0].n, 1);
+  assert.equal(
+    (
+      await pg.query(
+        "SELECT count(*)::int n FROM inventario_bloqueos_lote WHERE estado='CONGELADO'",
+      )
+    ).rows[0].n,
+    1,
+  );
 });

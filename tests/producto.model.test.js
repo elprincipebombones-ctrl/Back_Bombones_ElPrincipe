@@ -10,8 +10,8 @@ const productoBase = {
   estado: true,
 };
 
-test('acepta los cuatro tipos de producto definidos', async () => {
-  for (const tipoProducto of ['MP', 'INSUMO', 'EMPAQUE', 'PT']) {
+test('acepta los cinco tipos de producto, incluidos los semielaborados', async () => {
+  for (const tipoProducto of ['MP', 'INSUMO', 'EMPAQUE', 'PT', 'SE']) {
     await Producto.build({ ...productoBase, tipoProducto }).validate();
   }
 });

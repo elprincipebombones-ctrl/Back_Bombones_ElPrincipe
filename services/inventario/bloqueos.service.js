@@ -18,13 +18,7 @@ const whereClave = (clave) => ({ ...normalizarClave(clave), estado: 'CONGELADO' 
 
 const claveSerializacion = (clave) => {
   const c = normalizarClave(clave);
-  return JSON.stringify([
-    c.productoId,
-    c.bodegaId,
-    c.unidadMedidaId,
-    c.lote,
-    c.fechaVencimiento,
-  ]);
+  return JSON.stringify([c.productoId, c.bodegaId, c.unidadMedidaId, c.lote, c.fechaVencimiento]);
 };
 
 async function bloquearClave(clave, transaction) {
@@ -39,8 +33,8 @@ async function saldoFisico(clave, transaction) {
   const c = normalizarClave(clave);
   const [fila] = await models.sequelize.query(
     `SELECT COUNT(d.id)::int AS movimientos,
-      COUNT(d.id) FILTER (WHERE CASE WHEN m.tipo_documento IN ('EN','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END=0)::int AS pendientes,
-      COALESCE(SUM(d.cantidad * CASE WHEN m.tipo_documento IN ('EN','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END),0)::text AS saldo
+      COUNT(d.id) FILTER (WHERE CASE WHEN m.tipo_documento IN ('EN','ES','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END=0)::int AS pendientes,
+      COALESCE(SUM(d.cantidad * CASE WHEN m.tipo_documento IN ('EN','ES','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END),0)::text AS saldo
     FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
     WHERE m.estado='APLICADO' AND m.fecha<=CURRENT_TIMESTAMP AND d.producto_id=:productoId AND m.bodega_id=:bodegaId
       AND d.unidad_medida_id=:unidadMedidaId AND COALESCE(d.lote,d.lote_proveedor,'')=COALESCE(:lote,'')

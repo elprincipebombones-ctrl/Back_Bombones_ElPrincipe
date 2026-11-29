@@ -59,6 +59,12 @@ const Bodega = sequelize.define(
       defaultValue: false,
       field: 'es_bodega_pt_default',
     },
+    esBodegaSeDefault: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+      field: 'es_bodega_se_default',
+    },
   },
   {
     tableName: 'bodegas',

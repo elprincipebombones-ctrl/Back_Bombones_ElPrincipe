@@ -12,6 +12,7 @@ exports.listar = [
 ];
 exports.crear = [
   ...exports.orden,
+  body('idempotencia').optional().isUUID(),
   body('tipo').isIn(tipos),
   body('productoId').isUUID(),
   body('unidadMedidaId').isUUID(),

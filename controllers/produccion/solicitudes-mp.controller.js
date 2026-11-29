@@ -45,7 +45,9 @@ exports.crear = async (req, res, next) => {
     return created(
       res,
       await servicio.obtener(solicitud.id),
-      'Solicitud pendiente creada; no se movió inventario',
+      solicitud.estado === 'PENDIENTE'
+        ? 'Solicitud pendiente registrada; no se movió inventario'
+        : 'La solicitud ya estaba registrada',
     );
   } catch (error) {
     return manejarError(error, res, next);

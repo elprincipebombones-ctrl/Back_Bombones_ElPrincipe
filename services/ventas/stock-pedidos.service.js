@@ -11,7 +11,7 @@ const consulta = `
       d.fecha_vencimiento,
       d.cantidad,
       CASE
-        WHEN m.tipo_documento IN ('EN', 'AJN', 'TRN') THEN 1
+        WHEN m.tipo_documento IN ('EN', 'ES', 'AJN', 'TRN') THEN 1
         WHEN m.tipo_documento IN ('SA', 'AJS', 'TRS') THEN -1
         WHEN d.sentido = 'ENTRADA' THEN 1
         WHEN d.sentido = 'SALIDA' THEN -1

@@ -7,9 +7,9 @@ const calidadPdf = require('./calidad-pdf.presentacion');
 const TITULOS = {
   recepcion: 'Recepciones y proveedores',
   inventario: 'Inventario',
-  produccion: 'Órdenes de producción y lotes PT',
+  produccion: 'Órdenes OP/OS y lotes PT/SE',
   parciales: 'Parciales producidos',
-  materiasPrimas: 'Materias primas de las OT',
+  materiasPrimas: 'Materias primas de las órdenes OP/OS',
   solicitudes: 'Adicionales y devoluciones',
   mermas: 'Mermas',
   calidad: 'Calidad y PCC',
@@ -28,11 +28,12 @@ async function exportarProducto(query, usuario) {
     const datos = Object.fromEntries(Object.keys(TITULOS).map((clave) => [clave, []]));
     for await (const { bloque, filas } of bloques) datos[bloque].push(...filas);
     const tipos = {
-      ot: 'OT',
+      ot: 'Orden OP/OS',
+      tipo_orden: 'Tipo de orden',
       pedido: 'Pedido',
       despacho: 'Despacho',
       recepcion: 'Recepción',
-      mp: 'Materia prima',
+      mp: 'Materia prima o semielaborado',
       pt: 'Producto terminado',
     };
     const criteriosPdf = {
