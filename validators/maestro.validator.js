@@ -34,8 +34,8 @@ exports.crearProductoValidator = [
     .trim(),
 
   body('tipoProducto')
-    .isIn(['MP', 'INSUMO', 'EMPAQUE', 'PT'])
-    .withMessage('El tipo de producto debe ser MP, INSUMO, EMPAQUE o PT'),
+    .isIn(['MP', 'INSUMO', 'EMPAQUE', 'PT', 'SE'])
+    .withMessage('El tipo de producto debe ser MP, INSUMO, EMPAQUE, PT o SE'),
 
   body('categoriaProductoId').isUUID().withMessage('La categoría de producto es obligatoria'),
 
@@ -75,8 +75,8 @@ exports.actualizarProductoValidator = [
 
   body('tipoProducto')
     .optional()
-    .isIn(['MP', 'INSUMO', 'EMPAQUE', 'PT'])
-    .withMessage('El tipo de producto debe ser MP, INSUMO, EMPAQUE o PT'),
+    .isIn(['MP', 'INSUMO', 'EMPAQUE', 'PT', 'SE'])
+    .withMessage('El tipo de producto debe ser MP, INSUMO, EMPAQUE, PT o SE'),
 
   body('categoriaProductoId')
     .optional()
@@ -842,6 +842,7 @@ exports.crearBodegaValidator = [
 
   body('estado').optional().isBoolean().withMessage('El estado debe ser booleano'),
 
+  body('esBodegaSeDefault').optional().isBoolean(),
   body('esBodegaPtDefault')
     .optional()
     .isBoolean()
@@ -888,6 +889,7 @@ exports.actualizarBodegaValidator = [
 
   body('estado').optional().isBoolean().withMessage('El estado debe ser booleano'),
 
+  body('esBodegaSeDefault').optional().isBoolean(),
   body('esBodegaPtDefault')
     .optional()
     .isBoolean()

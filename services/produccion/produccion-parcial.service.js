@@ -18,6 +18,7 @@ const {
 const { resolverBodegaPep } = require('./bodega-pep.service');
 const { normalizarCantidad } = require('./conversion-unidad.service');
 const { verificarDisponible } = require('../inventario/bloqueos.service');
+const { esOs, tipoFabricado, destinoProduccion, documentoEntrada } = require('./tipos-orden');
 
 const redondear = (valor) => Number(Number(valor).toFixed(6));
 const error = (message, status = 422, details = null) =>
@@ -26,6 +27,7 @@ const error = (message, status = 422, details = null) =>
 const siguienteNumero = async (tipo, transaction) => {
   const secuencias = {
     EN: 'movimientos_en_numero_seq',
+    ES: 'movimientos_es_numero_seq',
     SA: 'movimientos_sa_numero_seq',
     LOTE: 'lotes_pt_numero_seq',
   };
@@ -71,7 +73,7 @@ const crearMovimiento = async ({
     detalles.map((detalle) => ({
       ...detalle,
       movimientoInventarioId: movimiento.id,
-      sentido: tipo === 'EN' ? 'ENTRADA' : 'SALIDA',
+      sentido: ['EN', 'ES'].includes(tipo) ? 'ENTRADA' : 'SALIDA',
     })),
     { transaction },
   );
@@ -93,6 +95,9 @@ const iniciarProduccion = async ({ ordenId, resultados, usuarioId, transaction }
     transaction,
   });
   const entradas = new Map((resultados || []).map((r) => [r.productoTerminadoId, r]));
+  if (detalles.some((d) => d.productoTerminado.tipoProducto !== tipoFabricado(orden)))
+    throw error('La orden contiene productos incompatibles con su tipo OP/OS', 409);
+  const destinoSe = esOs(orden) ? await destinoProduccion(orden, transaction) : null;
   if (
     !detalles.length ||
     entradas.size !== detalles.length ||
@@ -118,6 +123,7 @@ const iniciarProduccion = async ({ ordenId, resultados, usuarioId, transaction }
         cantidadPlaneada: detalle.cantidad,
         cantidadProducida: 0,
         unidadMedidaId: detalle.productoTerminado.unidadMedidaId,
+        ...(destinoSe ? { bodegaDestinoId: destinoSe.id } : {}),
         lotePt: await siguienteNumero('LOTE', transaction),
         fechaVencimientoFinal: entradas.get(detalle.productoTerminadoId).fechaVencimiento,
       },
@@ -266,10 +272,11 @@ const registrarParcial = async ({
   if (!resultado?.lotePt || !resultado.fechaVencimientoFinal)
     throw error('El PT no tiene lote y vencimiento asignados en esta OT');
   const pep = await resolverBodegaPep(transaction);
-  const destino = await Bodega.findOne({
-    where: { esBodegaPtDefault: true, estado: true },
+  const destino = await destinoProduccion(
+    orden,
     transaction,
-  });
+    esOs(orden) ? resultado.bodegaDestinoId : undefined,
+  );
   if (!destino || destino.id === pep.id)
     throw error('Configure una bodega PT predeterminada activa diferente de PEP', 409);
   // Mismo bloqueo de bodegas que usa Inventario: serializa consumos y traslados físicos.
@@ -296,7 +303,7 @@ const registrarParcial = async ({
   for (const lote of lotes) {
     const [fisico] = await sequelize.query(
       `SELECT COALESCE(SUM(d.cantidad * CASE
-      WHEN m.tipo_documento IN ('EN', 'AJN', 'TRN') THEN 1
+      WHEN m.tipo_documento IN ('EN', 'ES', 'AJN', 'TRN') THEN 1
       WHEN m.tipo_documento IN ('SA', 'AJS', 'TRS') THEN -1
       WHEN d.sentido = 'ENTRADA' THEN 1 WHEN d.sentido = 'SALIDA' THEN -1 ELSE 0 END), 0) AS saldo
       FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id = d.movimiento_inventario_id
@@ -341,7 +348,7 @@ const registrarParcial = async ({
     : null;
   const entrada = await crearMovimiento({
     ...comun,
-    tipo: 'EN',
+    tipo: documentoEntrada(orden),
     bodegaId: destino.id,
     detalles: [
       {

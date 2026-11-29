@@ -87,11 +87,12 @@ exports.catalogos = async (_req, res, next) => {
     );
 
     const productosTerminados = productos
-      .filter((producto) => producto.tipoProducto === 'PT')
+      .filter((producto) => ['PT', 'SE'].includes(producto.tipoProducto))
       .map((producto) => ({
         id: producto.id,
         codigo: producto.codigo,
         nombre: producto.nombre,
+        tipoProducto: producto.tipoProducto,
         unidadMedida: producto.unidadMedida,
         tieneFormula: productosConFormula.has(producto.id),
       }));
@@ -99,7 +100,8 @@ exports.catalogos = async (_req, res, next) => {
     const componentes = productos
       .filter(
         (producto) =>
-          ['MP', 'INSUMO', 'EMPAQUE'].includes(producto.tipoProducto) && !esMpCarnica(producto),
+          ['MP', 'INSUMO', 'EMPAQUE', 'SE'].includes(producto.tipoProducto) &&
+          !esMpCarnica(producto),
       )
       .map((producto) => ({
         tipo: 'PRODUCTO',
@@ -157,8 +159,8 @@ exports.catalogos = async (_req, res, next) => {
 exports.obtener = async (req, res, next) => {
   try {
     const producto = await Producto.findByPk(req.params.productoTerminadoId);
-    if (!producto || producto.tipoProducto !== 'PT') {
-      return fail(res, 'El producto terminado no existe o no es de tipo PT', 422);
+    if (!producto || !['PT', 'SE'].includes(producto.tipoProducto)) {
+      return fail(res, 'El producto debe ser PT o semielaborado (SE)', 422);
     }
     return ok(res, await obtenerFormula(producto.id));
   } catch (error) {
@@ -175,7 +177,7 @@ const validarComponente = async (componente, transaction) => {
     if (
       !producto ||
       !producto.estado ||
-      !['MP', 'INSUMO', 'EMPAQUE'].includes(producto.tipoProducto)
+      !['MP', 'INSUMO', 'EMPAQUE', 'SE'].includes(producto.tipoProducto)
     ) {
       return { error: 'Uno de los productos de la fórmula no existe o no está disponible' };
     }
@@ -228,15 +230,18 @@ const validarComponente = async (componente, transaction) => {
 exports.guardar = async (req, res, next) => {
   try {
     const resultado = await sequelize.transaction(async (transaction) => {
+      await sequelize.query("SELECT pg_advisory_xact_lock(hashtextextended('formulas-grafo', 0))", {
+        transaction,
+      });
       const productoTerminado = await Producto.findByPk(req.params.productoTerminadoId, {
         transaction,
       });
       if (
         !productoTerminado ||
         !productoTerminado.estado ||
-        productoTerminado.tipoProducto !== 'PT'
+        !['PT', 'SE'].includes(productoTerminado.tipoProducto)
       ) {
-        const error = new Error('Solo se pueden parametrizar productos activos de tipo PT');
+        const error = new Error('Solo se pueden formular productos activos PT o SE');
         error.status = 422;
         throw error;
       }
@@ -268,6 +273,34 @@ exports.guardar = async (req, res, next) => {
         });
       }
 
+      const existentes = await FormulaProducto.findAll({
+        where: { activo: true },
+        include: [{ model: FormulaComponente, as: 'componentes' }],
+        transaction,
+      });
+      const aristas = new Map(
+        existentes.map((f) => [
+          f.productoTerminadoId,
+          f.componentes.map((c) => c.productoId).filter(Boolean),
+        ]),
+      );
+      aristas.set(productoTerminado.id, componentes.map((c) => c.productoId).filter(Boolean));
+      const visitados = new Set();
+      const pendientes = [...aristas.get(productoTerminado.id)];
+      while (pendientes.length) {
+        const id = pendientes.pop();
+        if (id === productoTerminado.id)
+          throw Object.assign(
+            new Error(
+              'La fórmula no puede contenerse a sí misma, directa ni indirectamente mediante semielaborados.',
+            ),
+            { status: 422 },
+          );
+        if (!visitados.has(id)) {
+          visitados.add(id);
+          pendientes.push(...(aristas.get(id) || []));
+        }
+      }
       let formula = await FormulaProducto.findOne({
         where: { productoTerminadoId: productoTerminado.id, activo: true },
         transaction,

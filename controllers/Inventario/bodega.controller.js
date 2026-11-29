@@ -34,8 +34,16 @@ exports.obtener = async (req, res, next) => {
 
 exports.crear = async (req, res, next) => {
   try {
-    const { nombre, tipo, descripcion, direccion, responsableId, estado, esBodegaPtDefault } =
-      req.body;
+    const {
+      nombre,
+      tipo,
+      descripcion,
+      direccion,
+      responsableId,
+      estado,
+      esBodegaPtDefault,
+      esBodegaSeDefault,
+    } = req.body;
 
     if (!nombre) {
       return fail(res, 'Falta el nombre', 400);
@@ -48,12 +56,20 @@ exports.crear = async (req, res, next) => {
     if (esBodegaPtDefault && estado === false) {
       return fail(res, 'La bodega predeterminada de PT debe estar activa', 422);
     }
+    if (esBodegaSeDefault && (estado === false || esBodegaPtDefault))
+      return fail(res, 'El destino SE debe estar activo y ser diferente del destino PT.', 422);
 
     const bodega = await sequelize.transaction(async (transaction) => {
+      await sequelize.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('bodegas-destino-produccion', 0))",
+        { transaction },
+      );
       const codigo = await siguienteCodigoMaestro('bodega', sequelize, transaction);
       if (esBodegaPtDefault) {
         await Bodega.update({ esBodegaPtDefault: false }, { where: {}, transaction });
       }
+      if (esBodegaSeDefault)
+        await Bodega.update({ esBodegaSeDefault: false }, { where: {}, transaction });
 
       return Bodega.create(
         {
@@ -65,6 +81,7 @@ exports.crear = async (req, res, next) => {
           responsableId,
           estado: estado !== undefined ? estado : true,
           esBodegaPtDefault: Boolean(esBodegaPtDefault),
+          esBodegaSeDefault: Boolean(esBodegaSeDefault),
         },
         { transaction },
       );
@@ -85,6 +102,25 @@ exports.actualizar = async (req, res, next) => {
     }
 
     await sequelize.transaction(async (transaction) => {
+      await sequelize.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('bodegas-destino-produccion', 0))",
+        { transaction },
+      );
+      if (
+        req.body.esBodegaSeDefault &&
+        (req.body.esBodegaPtDefault ||
+          bodega.codigo === 'PEP' ||
+          (req.body.estado ?? bodega.estado) === false)
+      )
+        throw Object.assign(
+          new Error('Seleccione una bodega MP activa diferente de PEP y del destino PT.'),
+          { status: 422 },
+        );
+      if (req.body.esBodegaSeDefault)
+        await Bodega.update(
+          { esBodegaSeDefault: false },
+          { where: { id: { [Op.ne]: bodega.id } }, transaction },
+        );
       if (req.body.esBodegaPtDefault && req.body.estado !== false) {
         await Bodega.update(
           { esBodegaPtDefault: false },
@@ -96,9 +132,12 @@ exports.actualizar = async (req, res, next) => {
       }
 
       const cambios = { ...req.body };
+      if (cambios.esBodegaSeDefault) cambios.esBodegaPtDefault = false;
+      if (cambios.esBodegaPtDefault) cambios.esBodegaSeDefault = false;
       delete cambios.codigo;
       if (cambios.estado === false) {
         cambios.esBodegaPtDefault = false;
+        cambios.esBodegaSeDefault = false;
       }
       await bodega.update(cambios, { transaction });
     });

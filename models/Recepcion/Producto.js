@@ -32,7 +32,7 @@ const Producto = sequelize.define(
       allowNull: false,
       field: 'tipo_producto',
       validate: {
-        isIn: [['MP', 'INSUMO', 'EMPAQUE', 'PT']],
+        isIn: [['MP', 'INSUMO', 'EMPAQUE', 'PT', 'SE']],
       },
     },
 

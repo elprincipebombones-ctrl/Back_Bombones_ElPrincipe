@@ -15,7 +15,7 @@ const MovimientoInventario = sequelize.define(
       allowNull: false,
       field: 'tipo_documento',
       validate: {
-        isIn: [['EN', 'SA', 'AJ', 'TR', 'AJN', 'AJS', 'TRN', 'TRS']],
+        isIn: [['EN', 'ES', 'SA', 'AJ', 'TR', 'AJN', 'AJS', 'TRN', 'TRS']],
       },
     },
     numeroDocumento: {
@@ -70,7 +70,23 @@ const MovimientoInventario = sequelize.define(
       {
         unique: true,
         fields: ['origen', 'origen_id', 'tipo_documento'],
-        where: { origen: { [Op.ne]: 'RECEPCION' } },
+        where: {
+          [Op.and]: [
+            { origen: { [Op.ne]: 'RECEPCION' } },
+            {
+              [Op.or]: [
+                { origen: { [Op.notIn]: ['OT', 'OS'] } },
+                { tipoDocumento: { [Op.ne]: 'SA' } },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        name: 'movimientos_ot_salida_bodega_unique',
+        unique: true,
+        fields: ['origen_id', 'tipo_documento', 'bodega_id'],
+        where: { origen: { [Op.in]: ['OT', 'OS'] }, tipoDocumento: 'SA' },
       },
       { fields: ['tipo_documento'] },
       { fields: ['fecha'] },

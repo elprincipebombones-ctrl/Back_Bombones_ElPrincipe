@@ -2,7 +2,7 @@ const { QueryTypes } = require('sequelize');
 const { sequelize, Producto } = require('../../models');
 const { periodo } = require('./informes.service');
 const { tipoProducto } = require('./tipo-producto');
-const direccion = `CASE WHEN m.tipo_documento IN ('EN','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END`;
+const direccion = `CASE WHEN m.tipo_documento IN ('EN','ES','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END`;
 function filtros(query) {
   return {
     tipoProducto: tipoProducto(query.tipoProducto),
@@ -13,6 +13,7 @@ function filtros(query) {
     limit: Number(query.limite || 50),
     offset: (Number(query.pagina || 1) - 1) * Number(query.limite || 50),
     estadoStock: query.estadoStock || null,
+    soloConSaldo: query.soloConSaldo === true || query.soloConSaldo === 'true',
   };
 }
 async function existencias(query) {
@@ -71,6 +72,7 @@ async function existencias(query) {
     FROM disponibilidad l JOIN estados e USING ("productoId","bodegaId")
   ), filtrados AS (
     SELECT * FROM datos WHERE (:estadoStock::text IS NULL OR "estadoStock"=:estadoStock)
+      AND (NOT :soloConSaldo OR "inventarioFisico" IS NULL OR "inventarioFisico"::numeric <> 0)
   ) SELECT (SELECT COUNT(*)::int FROM filtrados) AS total,
     COALESCE((SELECT json_agg(f.datos) FROM (SELECT row_to_json(datos)::jsonb - 'inventarioDisponible' - 'inventarioOperativo' - 'inventarioDisponibleTexto' || jsonb_build_object('inventarioDisponible',"inventarioDisponibleTexto") AS datos FROM filtrados datos ORDER BY codigo,"bodegaId","unidadMedidaId",lote NULLS FIRST,"fechaVencimiento" NULLS FIRST LIMIT :limit OFFSET :offset) f),'[]'::json) AS filas,
     (SELECT json_build_object('agotados',COUNT(*) FILTER(WHERE estado='AGOTADO'),'criticos',COUNT(*) FILTER(WHERE estado='CRITICO'),'bajos',COUNT(*) FILTER(WHERE estado='BAJO'),'normales',COUNT(*) FILTER(WHERE estado='NORMAL'),'sinConfigurar',COUNT(*) FILTER(WHERE estado='SIN_CONFIGURAR'),'indeterminados',COUNT(*) FILTER(WHERE estado='INDETERMINADO')) FROM estados) AS resumen`,

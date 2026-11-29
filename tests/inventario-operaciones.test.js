@@ -77,7 +77,7 @@ async function entorno(t) {
     CREATE TABLE categorias_productos(id uuid PRIMARY KEY,codigo text,nombre text,descripcion text,clasificacion_mp text,requiere_lote boolean DEFAULT false,requiere_fecha_vencimiento boolean DEFAULT false,requiere_temperatura boolean DEFAULT false,estado boolean DEFAULT true,created_at timestamptz,updated_at timestamptz);
     CREATE TABLE unidades_medida(id uuid PRIMARY KEY,codigo text,nombre text,simbolo text,estado boolean DEFAULT true,created_at timestamptz,updated_at timestamptz);
     CREATE TABLE productos(id uuid PRIMARY KEY,codigo text,nombre text,descripcion text,categoria_producto_id uuid,unidad_medida_id uuid,estado boolean DEFAULT true,created_at timestamptz,updated_at timestamptz,tipo_producto text,condicion_termica_id uuid,familia_mp_carnica_id uuid);
-    CREATE TABLE bodegas(id uuid PRIMARY KEY,codigo text,nombre text,tipo text,descripcion text,direccion text,responsable_id uuid,estado boolean DEFAULT true,es_bodega_pt_default boolean DEFAULT false,created_at timestamptz,updated_at timestamptz);
+    CREATE TABLE bodegas(id uuid PRIMARY KEY,codigo text,nombre text,tipo text,descripcion text,direccion text,responsable_id uuid,estado boolean DEFAULT true,es_bodega_pt_default boolean DEFAULT false,es_bodega_se_default boolean DEFAULT false,created_at timestamptz,updated_at timestamptz);
     CREATE TABLE movimientos_inventario(id uuid PRIMARY KEY,tipo_documento text,numero_documento text UNIQUE,fecha timestamptz,bodega_id uuid,estado text,origen text,origen_id uuid,usuario_id uuid,observaciones text,created_at timestamptz,updated_at timestamptz,UNIQUE(origen,origen_id));
     CREATE TABLE detalle_movimiento(id uuid PRIMARY KEY,movimiento_inventario_id uuid REFERENCES movimientos_inventario(id),producto_id uuid,unidad_medida_id uuid,cantidad numeric(15,3) CHECK(cantidad>0),sentido text,lote text,lote_proveedor text,fecha_vencimiento date,costo_unitario numeric,costo_total numeric,observaciones text,created_at timestamptz,updated_at timestamptz);
     CREATE TABLE configuraciones_stock(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),producto_id uuid,bodega_id uuid,stock_minimo numeric(15,3),punto_reorden numeric(15,3),stock_maximo numeric(15,3),activo boolean DEFAULT true,usuario_id uuid,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),UNIQUE(producto_id,bodega_id));
@@ -109,7 +109,7 @@ test('guardar aplica conteo y tipos reales; reintentos no duplican', async (t) =
     bodegaId: id(6),
     nota: 'Conteo físico',
     detalles: [
-      { productoId: id(4), cantidadContada: '12', cantidadSistema: '10' },
+      { productoId: id(4), cantidadContada: '12', cantidadSistema: '10.000000' },
       { productoId: id(5), cantidadContada: '3', cantidadSistema: '8' },
     ],
   };
@@ -144,6 +144,74 @@ test('guardar aplica conteo y tipos reales; reintentos no duplican', async (t) =
     '12.000',
   );
 });
+test('ES y SE participan en existencias, Kardex e informes con efecto de entrada', async (t) => {
+  const pg = await entorno(t);
+  await pg.exec(`ALTER TABLE movimientos_inventario DROP CONSTRAINT movimientos_inventario_tipo_documento_check;
+    UPDATE productos SET tipo_producto='SE' WHERE id='${id(4)}';
+    INSERT INTO movimientos_inventario(id,tipo_documento,numero_documento,fecha,bodega_id,estado,origen,origen_id)
+      VALUES('${id(90)}','ES','ES-000001','2020-01-02','${id(6)}','APLICADO','PRODUCCION_PARCIAL','${id(91)}');
+    INSERT INTO detalle_movimiento(id,movimiento_inventario_id,producto_id,unidad_medida_id,cantidad)
+      VALUES('${id(92)}','${id(90)}','${id(4)}','${id(3)}',2.5);`);
+  const existencias = await consultas.existencias({
+    bodegaId: id(6),
+    tipoProducto: 'SE',
+    soloConSaldo: true,
+  });
+  assert.equal(existencias.total, 1);
+  assert.equal(existencias.filas[0].inventarioDisponible, '12.500');
+  const kardex = await consultas.kardex({
+    productoId: id(4),
+    bodegaId: id(6),
+    fechaDesde: '2020-01-01',
+    fechaHasta: '2020-01-31',
+  });
+  assert.ok(kardex.filas.some((f) => f.tipoDocumento === 'ES' && f.entradas === '2.500'));
+  const informe = await require('../services/inventario/informes.service').informe({
+    tipoProducto: 'SE',
+    bodegaId: id(6),
+    fechaDesde: '2020-01-01',
+    fechaHasta: '2020-01-31',
+  });
+  assert.equal(informe.filas.length, 1);
+  assert.equal(Number(informe.filas[0].entradas), 12.5);
+  assert.equal(Number(informe.filas[0].inventarioDisponible), 12.5);
+});
+test('existencias sin ceros filtra antes de paginar y conserva cantidades negativas', async (t) => {
+  const pg = await entorno(t);
+  assert.equal((await consultas.existencias({ productoId: id(4) })).total, 3);
+  const pagina = await consultas.existencias({ productoId: id(4), soloConSaldo: 'true', limit: 1 });
+  assert.equal(pagina.total, 1);
+  assert.equal(pagina.filas.length, 1);
+  assert.equal(pagina.filas[0].bodegaId, id(6));
+  await pg.exec(`UPDATE detalle_movimiento SET cantidad=12 WHERE id='${id(11)}';
+    UPDATE movimientos_inventario SET tipo_documento='SA' WHERE id='${id(10)}';`);
+  const negativos = await consultas.existencias({ productoId: id(4), soloConSaldo: true });
+  assert.equal(negativos.total, 1);
+  assert.equal(negativos.filas[0].inventarioFisico, '-12.000');
+});
+
+test('conteo nuevo valida lote y vencimiento según categoría sin crear documentos incompletos', async (t) => {
+  const pg = await entorno(t);
+  await pg.exec(
+    `UPDATE categorias_productos SET requiere_lote=true, requiere_fecha_vencimiento=true WHERE id='${id(2)}';`,
+  );
+  const body = {
+    idempotencia: id(85),
+    bodegaId: id(7),
+    nota: 'Conteo nuevo con lote',
+    detalles: [{ productoId: id(4), cantidadContada: '2.5', cantidadSistema: '0' }],
+  };
+  await assert.rejects(operaciones.guardarConteo(body, id(1)), (e) => e.status === 422);
+  body.detalles[0].lote = 'LOTE-NUEVO';
+  await assert.rejects(operaciones.guardarConteo(body, id(1)), (e) => e.status === 422);
+  assert.equal(await models.OperacionInventario.count(), 0);
+  body.detalles[0].fechaVencimiento = '2027-12-31';
+  const conteo = await operaciones.guardarConteo(body, id(1));
+  assert.equal(conteo.estado, 'APLICADO');
+  assert.equal(conteo.documentos.length, 1);
+  assert.equal((await operaciones.guardarConteo(body, id(1))).id, conteo.id);
+});
+
 test('guardar revierte conteo y documentos si falla un ajuste', async (t) => {
   const pg = await entorno(t);
   await pg.exec(`CREATE FUNCTION fallar_ajuste() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.tipo_documento='AJS' THEN RAISE EXCEPTION 'fallo simulado'; END IF; RETURN NEW; END $$;

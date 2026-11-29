@@ -83,12 +83,12 @@ function presentar(reporte, origen, bloques) {
     bloques.inventario,
   );
 
-  reporte.seccion('Producción y lotes PT');
+  reporte.seccion('Producción OP/OS y lotes PT/SE');
   reporte.tabla(
     [
-      c('ot', 'OT'),
-      c('producto', 'Producto PT', 1.8, { valor: producto }),
-      c('lote', 'Lote PT'),
+      c('ot', 'Orden OP/OS'),
+      c('producto', 'Producto PT/SE', 1.8, { valor: producto }),
+      c('lote', 'Lote PT/SE'),
       c('cantidad_planeada', 'Planeado', 1, { valor: q('cantidad_planeada') }),
       c('cantidad_producida', 'Producido', 1, { valor: q('cantidad_producida') }),
       c('estado', 'Estado', 1.1, { estado: true }),
@@ -106,13 +106,13 @@ function presentar(reporte, origen, bloques) {
   reporte.tabla(
     [
       c('fecha', 'Fecha', 1.3),
-      c('ot', 'OT'),
-      c('producto', 'Producto PT', 2, { valor: producto }),
+      c('ot', 'Orden OP/OS'),
+      c('producto', 'Producto PT/SE', 2, { valor: producto }),
       c('lote', 'Lote'),
       c('cantidad', 'Cantidad', 1, { valor: q('cantidad') }),
       c('usuario', 'Usuario', 1.3),
       c('salida_pep', 'Salida PEP'),
-      c('entrada_pt', 'Entrada PT'),
+      c('entrada_pt', 'Entrada PT/SE'),
     ],
     bloques.parciales,
   );
@@ -122,7 +122,7 @@ function presentar(reporte, origen, bloques) {
   // las dos caras de un traslado como si fueran consumos diferentes.
   reporte.tabla(
     [
-      c('ot', 'OT'),
+      c('ot', 'Orden OP/OS'),
       c('producto', 'Materia prima', 1.8, { valor: producto }),
       c('lote', 'Lote'),
       c('etapa', 'Etapa', 1.2),
@@ -138,7 +138,7 @@ function presentar(reporte, origen, bloques) {
   reporte.seccion('Adicionales y devoluciones');
   reporte.tabla(
     [
-      c('ot', 'OT'),
+      c('ot', 'Orden OP/OS'),
       c('tipo', 'Tipo'),
       c('producto', 'Producto', 1.6, { valor: producto }),
       c('lote', 'Lote'),
@@ -162,7 +162,7 @@ function presentar(reporte, origen, bloques) {
   reporte.tabla(
     [
       c('fecha', 'Fecha', 1.3),
-      c('ot', 'OT'),
+      c('ot', 'Orden OP/OS'),
       c('tipo', 'Tipo', 0.6),
       c('producto', 'Producto', 1.7, { valor: producto }),
       c('cantidad', 'Cantidad', 1, { valor: q('cantidad') }),

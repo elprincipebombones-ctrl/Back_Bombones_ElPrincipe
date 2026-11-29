@@ -107,7 +107,11 @@ test('bodegas genera el código dentro de la transacción y conserva la selecci�
     respuesta(),
     next,
   );
-  assert.deepEqual(actualizado, { estado: false, esBodegaPtDefault: false });
+  assert.deepEqual(actualizado, {
+    estado: false,
+    esBodegaPtDefault: false,
+    esBodegaSeDefault: false,
+  });
 });
 
 test('la migración continúa cada consecutivo sin cambiar históricos y admite asignaciones simultáneas', async () => {

@@ -19,7 +19,10 @@ const cargarModelos = (directorio) => {
 cargarModelos(__dirname);
 db.Recepcion.hasMany(db.DocumentoRecepcion, { foreignKey: 'recepcionId', as: 'documentos' });
 db.DocumentoRecepcion.belongsTo(db.Recepcion, { foreignKey: 'recepcionId', as: 'recepcion' });
-db.OperacionInventario.belongsTo(db.Usuario, { foreignKey: 'aplicadoPor', as: 'usuarioAplicacion' });
+db.OperacionInventario.belongsTo(db.Usuario, {
+  foreignKey: 'aplicadoPor',
+  as: 'usuarioAplicacion',
+});
 db.OperacionInventario.hasMany(db.LineaOperacionInventario, {
   foreignKey: 'operacionId',
   as: 'detalles',
@@ -287,6 +290,12 @@ db.MovimientoInventario.hasOne(db.OrdenProduccion, {
 db.OrdenProduccion.belongsTo(db.MovimientoInventario, {
   foreignKey: 'movimientoSalidaId',
   as: 'movimientoSalida',
+});
+db.OrdenProduccion.hasMany(db.MovimientoInventario, {
+  foreignKey: 'origenId',
+  constraints: false,
+  as: 'movimientosSalida',
+  scope: { origen: { [require('sequelize').Op.in]: ['OT', 'OS'] }, tipoDocumento: 'SA' },
 });
 db.Usuario.hasMany(db.OrdenProduccion, {
   foreignKey: 'usuarioFinalizacionId',

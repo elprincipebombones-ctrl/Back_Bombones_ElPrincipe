@@ -20,6 +20,13 @@ const {
 } = require('../../models');
 
 const { listarParciales, saldosPep, siguienteNumero } = require('./produccion-parcial.service');
+const {
+  esOs,
+  origenOrden,
+  documentoEntrada,
+  destinoProduccion,
+  fechaValida,
+} = require('./tipos-orden');
 
 class ControlProduccionError extends Error {
   constructor(message, status = 422, details = null) {
@@ -121,6 +128,22 @@ const includeMerma = [
   { model: MotivoMerma, as: 'motivo' },
   { model: Usuario, as: 'usuario', attributes: ['id', 'nombre', 'correo'] },
 ];
+includeDetalleControl.push({
+  model: MovimientoInventario,
+  as: 'movimientosSalida',
+  separate: true,
+  required: false,
+  include: [
+    {
+      model: DetalleMovimiento,
+      as: 'detalles',
+      include: [
+        { model: Producto, as: 'producto' },
+        { model: UnidadMedida, as: 'unidadMedida' },
+      ],
+    },
+  ],
+});
 
 const obtenerOrden = async (id, transaction, lock = false, permitirFinalizada = false) => {
   if (lock) {
@@ -166,7 +189,10 @@ const obtenerOrden = async (id, transaction, lock = false, permitirFinalizada = 
 
 const consolidarConsumosMp = (orden) => {
   const consumos = new Map();
-  for (const detalle of orden.movimientoSalida?.detalles || []) {
+  const movimientos = orden.movimientosSalida?.length
+    ? orden.movimientosSalida
+    : [orden.movimientoSalida].filter(Boolean);
+  for (const detalle of movimientos.flatMap((m) => m.detalles || [])) {
     const actual = consumos.get(detalle.productoId);
     consumos.set(detalle.productoId, {
       productoId: detalle.productoId,
@@ -346,6 +372,7 @@ const obtenerDetalleControl = async (id, transaction) => {
     orden: {
       id: orden.id,
       numero: orden.numero,
+      tipoOrden: orden.tipoOrden || 'OP',
       fecha: orden.fecha,
       estado: orden.estado,
       observaciones: orden.observaciones,
@@ -356,6 +383,10 @@ const obtenerDetalleControl = async (id, transaction) => {
       responsable: orden.usuario,
       fechaSalidaMp: orden.fechaSalidaMp,
       usuarioSalidaMp: orden.usuarioSalidaMp,
+      movimientosSalida: (orden.movimientosSalida?.length
+        ? orden.movimientosSalida
+        : [orden.movimientoSalida]
+      ).map((m) => ({ id: m.id, numeroDocumento: m.numeroDocumento, fecha: m.fecha })),
       movimientoSalida: {
         id: orden.movimientoSalida.id,
         numeroDocumento: orden.movimientoSalida.numeroDocumento,
@@ -617,7 +648,11 @@ const validarBaseCierre = async (orden, transaction) => {
   }
 
   const entradaExistente = await MovimientoInventario.findOne({
-    where: { origen: 'OT', origenId: orden.id, tipoDocumento: 'EN' },
+    where: {
+      origen: origenOrden(orden),
+      origenId: orden.id,
+      tipoDocumento: documentoEntrada(orden),
+    },
     transaction,
     lock: transaction.LOCK.UPDATE,
   });
@@ -652,7 +687,11 @@ const validarBaseCierre = async (orden, transaction) => {
   const resultadosInvalidos = (orden.resultadosProduccion || []).filter((resultado) => {
     const producido = Number(resultado.cantidadProducida);
 
-    return !Number.isFinite(producido) || producido <= 0;
+    return (
+      !Number.isFinite(producido) ||
+      producido <= 0 ||
+      (esOs(orden) && !fechaValida(resultado.fechaVencimientoFinal))
+    );
   });
   if (resultadosInvalidos.length) {
     throw new ControlProduccionError(
@@ -677,11 +716,11 @@ const asegurarLotes = async (resultados, transaction) => {
 const prepararCierre = async (ordenId, transaction) => {
   const orden = await obtenerOrden(ordenId, transaction, true);
   const resultados = await validarBaseCierre(orden, transaction);
-  const bodegaDefault = await Bodega.findOne({
-    where: { esBodegaPtDefault: true, estado: true },
+  const bodegaDefault = await destinoProduccion(
+    orden,
     transaction,
-    lock: transaction.LOCK.UPDATE,
-  });
+    esOs(orden) && orden.movimientoPepId ? resultados[0]?.bodegaDestinoId : undefined,
+  );
   if (!bodegaDefault) {
     throw new ControlProduccionError(
       'Configure una bodega activa como destino predeterminado de producto terminado',
@@ -710,6 +749,7 @@ const prepararCierre = async (ordenId, transaction) => {
   return {
     ordenId: orden.id,
     numero: orden.numero,
+    tipoOrden: orden.tipoOrden || 'OP',
     produccionParcial: Boolean(orden.movimientoPepId),
     fechaVencimientoSugerida: sugerida,
     bodegaDefault,
@@ -742,6 +782,24 @@ const cerrarProduccion = async ({
   const orden = await obtenerOrden(ordenId, transaction, true);
   const resultados = await validarBaseCierre(orden, transaction);
   if (orden.movimientoPepId) {
+    if (esOs(orden)) {
+      const confirmados = new Map(
+        (resultadosEntrada || []).map((r) => [r.resultadoProduccionId, r.fechaVencimientoFinal]),
+      );
+      if (
+        confirmados.size !== resultados.length ||
+        (resultadosEntrada || []).length !== resultados.length ||
+        resultados.some(
+          (r) =>
+            !fechaValida(confirmados.get(r.id)) ||
+            confirmados.get(r.id) !== r.fechaVencimientoFinal,
+        )
+      )
+        throw new ControlProduccionError(
+          'Confirma los vencimientos de todos los semielaborados. Deben coincidir con los lotes ya ingresados mediante ES.',
+          422,
+        );
+    }
     await orden.update(
       { estado: 'FINALIZADA', fechaFinalizacion: new Date(), usuarioFinalizacionId: usuarioId },
       { transaction },
@@ -749,11 +807,7 @@ const cerrarProduccion = async ({
     return null;
   }
 
-  const bodegaDefault = await Bodega.findOne({
-    where: { esBodegaPtDefault: true, estado: true },
-    transaction,
-    lock: transaction.LOCK.UPDATE,
-  });
+  const bodegaDefault = await destinoProduccion(orden, transaction);
   if (!bodegaDefault) {
     throw new ControlProduccionError(
       'Configure una bodega activa como destino predeterminado de producto terminado',
@@ -799,15 +853,15 @@ const cerrarProduccion = async ({
   }
 
   const fecha = new Date();
-  const numeroDocumento = await siguienteNumero('EN', transaction);
+  const numeroDocumento = await siguienteNumero(documentoEntrada(orden), transaction);
   const movimiento = await MovimientoInventario.create(
     {
-      tipoDocumento: 'EN',
+      tipoDocumento: documentoEntrada(orden),
       numeroDocumento,
       fecha,
       bodegaId: bodegaDestino.id,
       estado: 'APLICADO',
-      origen: 'OT',
+      origen: origenOrden(orden),
       origenId: orden.id,
       usuarioId,
       observaciones: `Entrada de producto terminado por cierre de ${orden.numero}`,

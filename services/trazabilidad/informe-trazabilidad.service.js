@@ -64,7 +64,7 @@ const obtenerCabeceras = (lote, filtros, database) =>
       u.simbolo AS "unidadSimbolo", rp.fecha_vencimiento_sugerida AS "fechaVencimientoSugerida",
       rp.fecha_vencimiento_final AS "fechaVencimientoFinal", rp.bodega_destino_id AS "bodegaDestinoId",
       b.codigo AS "bodegaDestinoCodigo", b.nombre AS "bodegaDestinoNombre",
-      op.id AS "ordenProduccionId", op.numero AS "ordenNumero", op.fecha AS "fechaOrden",
+      op.id AS "ordenProduccionId", op.numero AS "ordenNumero", op.tipo_orden AS "tipoOrden", op.fecha AS "fechaOrden",
       op.estado AS "estadoOrden", op.observaciones AS "ordenObservaciones",
       op.fecha_inicio AS "fechaInicio", op.fecha_salida_mp AS "fechaSalidaMp",
       op.fecha_finalizacion AS "fechaFinalizacion", op.movimiento_salida_id AS "movimientoSalidaId",
@@ -107,7 +107,7 @@ const obtenerConsumos = (ordenId, esParcial, database) =>
     JOIN bodegas b ON b.id=m.bodega_id
     LEFT JOIN reportes_produccion r ON r.movimiento_salida_id=m.id AND r.orden_produccion_id=:ordenId
     WHERE m.estado='APLICADO' AND d.sentido='SALIDA' AND (
-      (:esParcial = false AND m.origen='OT' AND m.origen_id=:ordenId)
+      (:esParcial = false AND m.origen IN ('OT','OS') AND m.origen_id=:ordenId)
       OR (:esParcial = true AND r.id IS NOT NULL)
     ) ORDER BY m.fecha,d.id`,
     { ordenId, esParcial },
@@ -148,7 +148,8 @@ const obtenerRecepcionesOrigen = async (consumos, database) => {
     );
     return {
       detalleMovimientoId: consumo.detalleMovimientoId,
-      estadoVinculo: candidatas.length === 1 ? 'UNICO' : candidatas.length ? 'AMBIGUO' : 'NO_ENCONTRADO',
+      estadoVinculo:
+        candidatas.length === 1 ? 'UNICO' : candidatas.length ? 'AMBIGUO' : 'NO_ENCONTRADO',
       criterioVinculo: 'PRODUCTO_LOTE_VENCIMIENTO',
       recepciones: candidatas.map((fila) => ({
         ...fila,
@@ -169,40 +170,60 @@ const obtenerRecepcionesOrigen = async (consumos, database) => {
 const obtenerControlesRecepcion = async (recepcionIds, database) => {
   if (!recepcionIds.length) return [];
   const [generales, temperaturas, acciones, vehiculos] = await Promise.all([
-    consulta(database, `SELECT r.id AS "recepcionId", row_to_json(v) AS verificacion,
+    consulta(
+      database,
+      `SELECT r.id AS "recepcionId", row_to_json(v) AS verificacion,
       row_to_json(c) AS "condicionAmbiental", row_to_json(rr) AS resultado
       FROM recepciones r LEFT JOIN verificaciones_recepcion v ON v.recepcion_id=r.id
       LEFT JOIN condiciones_ambientales_recepcion c ON c.recepcion_id=r.id
-      LEFT JOIN resultados_recepcion rr ON rr.recepcion_id=r.id WHERE r.id IN (:ids)`, { ids: recepcionIds }),
-    consulta(database, `SELECT t.*,t.recepcion_id AS "recepcionId",t.producto_id AS "productoId",
+      LEFT JOIN resultados_recepcion rr ON rr.recepcion_id=r.id WHERE r.id IN (:ids)`,
+      { ids: recepcionIds },
+    ),
+    consulta(
+      database,
+      `SELECT t.*,t.recepcion_id AS "recepcionId",t.producto_id AS "productoId",
       t.detalle_recepcion_id AS "detalleRecepcionId",p.codigo AS "productoCodigo",p.nombre AS "productoNombre",
       ct.temperatura_minima AS "criterioMinimo",ct.temperatura_maxima AS "criterioMaximo"
       FROM temperaturas_recepcion t JOIN productos p ON p.id=t.producto_id
       LEFT JOIN condiciones_termicas ct ON ct.id=p.condicion_termica_id WHERE t.recepcion_id IN (:ids)
-      ORDER BY t.hora,t.id`, { ids: recepcionIds }),
-    consulta(database, `SELECT a.*,a.recepcion_id AS "recepcionId",a.detalle_recepcion_id AS "detalleRecepcionId"
-      FROM acciones_mejora_recepcion a WHERE a.recepcion_id IN (:ids) ORDER BY a.created_at,a.id`, { ids: recepcionIds }),
-    consulta(database, `SELECT rv.*,rv.recepcion_id AS "recepcionId" FROM recepciones_vehiculos rv
-      WHERE rv.recepcion_id IN (:ids) ORDER BY rv.created_at,rv.id`, { ids: recepcionIds }),
+      ORDER BY t.hora,t.id`,
+      { ids: recepcionIds },
+    ),
+    consulta(
+      database,
+      `SELECT a.*,a.recepcion_id AS "recepcionId",a.detalle_recepcion_id AS "detalleRecepcionId"
+      FROM acciones_mejora_recepcion a WHERE a.recepcion_id IN (:ids) ORDER BY a.created_at,a.id`,
+      { ids: recepcionIds },
+    ),
+    consulta(
+      database,
+      `SELECT rv.*,rv.recepcion_id AS "recepcionId" FROM recepciones_vehiculos rv
+      WHERE rv.recepcion_id IN (:ids) ORDER BY rv.created_at,rv.id`,
+      { ids: recepcionIds },
+    ),
   ]);
   return recepcionIds.map((id) => ({
     recepcionId: id,
     verificacion: generales.find((x) => x.recepcionId === id)?.verificacion || null,
     condicionAmbiental: generales.find((x) => x.recepcionId === id)?.condicionAmbiental || null,
     resultado: generales.find((x) => x.recepcionId === id)?.resultado || null,
-    temperaturas: temperaturas.filter((x) => x.recepcionId === id).map((x) => ({
-      ...x,
-      temperatura: numero(x.temperatura),
-      criterioMinimo: numero(x.criterioMinimo),
-      criterioMaximo: numero(x.criterioMaximo),
-    })),
+    temperaturas: temperaturas
+      .filter((x) => x.recepcionId === id)
+      .map((x) => ({
+        ...x,
+        temperatura: numero(x.temperatura),
+        criterioMinimo: numero(x.criterioMinimo),
+        criterioMaximo: numero(x.criterioMaximo),
+      })),
     accionesMejora: acciones.filter((x) => x.recepcionId === id),
     vehiculos: vehiculos.filter((x) => x.recepcionId === id),
   }));
 };
 
 const obtenerMermas = (ordenId, database) =>
-  consulta(database, `SELECT mp.id,mp.tipo_merma AS "tipoMerma",mp.producto_id AS "productoId",
+  consulta(
+    database,
+    `SELECT mp.id,CASE WHEN p.tipo_producto='SE' AND mp.tipo_merma='PT' THEN 'SE' ELSE mp.tipo_merma END AS "tipoMerma",mp.producto_id AS "productoId",
     p.codigo AS "productoCodigo",p.nombre AS "productoNombre",mp.cantidad,
     mp.unidad_medida_id AS "unidadMedidaId",u.simbolo AS unidad,mm.codigo AS "motivoCodigo",
     mm.nombre AS "motivoNombre",mp.observacion,mp.fecha,
@@ -210,26 +231,36 @@ const obtenerMermas = (ordenId, database) =>
     FROM mermas_produccion mp JOIN productos p ON p.id=mp.producto_id
     JOIN unidades_medida u ON u.id=mp.unidad_medida_id
     JOIN motivos_merma mm ON mm.id=mp.motivo_merma_id LEFT JOIN usuarios us ON us.id=mp.usuario_id
-    WHERE mp.orden_produccion_id=:ordenId ORDER BY mp.fecha,mp.id`, { ordenId });
+    WHERE mp.orden_produccion_id=:ordenId ORDER BY mp.fecha,mp.id`,
+    { ordenId },
+  );
 
 const obtenerParciales = (ordenId, database) =>
-  consulta(database, `SELECT r.id,r.fecha,r.cantidad,r.lote,r.producto_terminado_id AS "productoId",
+  consulta(
+    database,
+    `SELECT r.id,r.fecha,r.cantidad,r.lote,r.producto_terminado_id AS "productoId",
     p.codigo AS "productoCodigo",p.nombre AS "productoNombre",u.simbolo AS unidad,
     r.movimiento_salida_id AS "movimientoSalidaId",r.movimiento_entrada_id AS "movimientoEntradaId",
     us.id AS "usuarioId",us.nombre AS "usuarioNombre",us.correo AS "usuarioCorreo"
     FROM reportes_produccion r JOIN productos p ON p.id=r.producto_terminado_id
     JOIN unidades_medida u ON u.id=r.unidad_medida_id LEFT JOIN usuarios us ON us.id=r.usuario_id
-    WHERE r.orden_produccion_id=:ordenId ORDER BY r.fecha,r.id`, { ordenId });
+    WHERE r.orden_produccion_id=:ordenId ORDER BY r.fecha,r.id`,
+    { ordenId },
+  );
 
 const obtenerMovimientosPt = (productoId, lote, ordenId, database) =>
-  consulta(database, `SELECT m.id,m.tipo_documento AS "tipoDocumento",m.numero_documento AS "numeroDocumento",
+  consulta(
+    database,
+    `SELECT m.id,m.tipo_documento AS "tipoDocumento",m.numero_documento AS "numeroDocumento",
     m.fecha,m.estado,m.origen,m.origen_id AS "origenId",m.bodega_id AS "bodegaId",b.nombre AS bodega,
     d.id AS "detalleMovimientoId",d.cantidad,u.simbolo AS unidad,d.sentido,d.fecha_vencimiento AS "fechaVencimiento"
     FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
     JOIN bodegas b ON b.id=m.bodega_id JOIN unidades_medida u ON u.id=d.unidad_medida_id
     WHERE d.producto_id=:productoId AND COALESCE(d.lote,d.lote_proveedor)=:lote AND m.estado='APLICADO'
-      AND NOT (m.origen='OT' AND m.origen_id=:ordenId AND d.sentido='SALIDA')
-    ORDER BY m.fecha,m.id,d.id`, { productoId, lote, ordenId });
+      AND NOT (m.origen IN ('OT','OS') AND m.origen_id=:ordenId AND d.sentido='SALIDA')
+    ORDER BY m.fecha,m.id,d.id`,
+    { productoId, lote, ordenId },
+  );
 
 const obtenerTrazabilidadAdelante = async (
   productoId,
@@ -277,7 +308,11 @@ const obtenerTrazabilidadAdelante = async (
       clasificacion = 'ENTREGA_CLIENTE';
     else if (['TRS', 'TRN'].includes(fila.tipoDocumento) || fila.origen === 'TRASLADO')
       clasificacion = 'TRASLADO_INTERNO';
-    else if (fila.origen === 'OT' && fila.origenId === ordenId && fila.sentido === 'ENTRADA')
+    else if (
+      ['OT', 'OS'].includes(fila.origen) &&
+      fila.origenId === ordenId &&
+      fila.sentido === 'ENTRADA'
+    )
       clasificacion = 'ENTRADA_PRODUCCION';
     else if (fila.origen === 'PRODUCCION_PARCIAL' && fila.sentido === 'ENTRADA')
       clasificacion = 'ENTRADA_PRODUCCION_PARCIAL';
@@ -299,22 +334,21 @@ const obtenerTrazabilidadAdelante = async (
             ciudadRegistrada: fila.clienteCiudadRegistrada,
           }
         : null,
-      destinoRegistrado:
-        fila.clienteId
+      destinoRegistrado: fila.clienteId
+        ? {
+            tipo: 'DOMICILIO_CLIENTE',
+            direccion: fila.clienteDireccionRegistrada,
+            ciudad: fila.clienteCiudadRegistrada,
+            esDireccionEntregaConfirmada: false,
+          }
+        : fila.bodegaDestinoId
           ? {
-              tipo: 'DOMICILIO_CLIENTE',
-              direccion: fila.clienteDireccionRegistrada,
-              ciudad: fila.clienteCiudadRegistrada,
-              esDireccionEntregaConfirmada: false,
+              tipo: 'BODEGA_INTERNA',
+              bodegaId: fila.bodegaDestinoId,
+              codigo: fila.bodegaDestinoCodigo,
+              nombre: fila.bodegaDestinoNombre,
             }
-          : fila.bodegaDestinoId
-            ? {
-                tipo: 'BODEGA_INTERNA',
-                bodegaId: fila.bodegaDestinoId,
-                codigo: fila.bodegaDestinoCodigo,
-                nombre: fila.bodegaDestinoNombre,
-              }
-            : null,
+          : null,
     };
   });
   const existencias = new Map();
@@ -328,7 +362,7 @@ const obtenerTrazabilidadAdelante = async (
       unidad: movimiento.unidad,
       cantidadRestante: 0,
     };
-    const signo = ['EN', 'AJN', 'TRN'].includes(movimiento.tipoDocumento)
+    const signo = ['EN', 'ES', 'AJN', 'TRN'].includes(movimiento.tipoDocumento)
       ? 1
       : ['SA', 'AJS', 'TRS'].includes(movimiento.tipoDocumento)
         ? -1
@@ -362,12 +396,7 @@ const obtenerTrazabilidadAdelante = async (
   };
 };
 
-const obtenerTrazabilidadInversa = async (
-  productoId,
-  lote,
-  filtros = {},
-  database = sequelize,
-) => {
+const obtenerTrazabilidadInversa = async (productoId, lote, filtros = {}, database = sequelize) => {
   const fechaVencimiento = filtros.fechaVencimiento || null;
   const producto = await consulta(
     database,
@@ -410,7 +439,7 @@ const obtenerTrazabilidadInversa = async (
         upt.simbolo AS "unidadProductoTerminado"
       FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
       LEFT JOIN reportes_produccion rep ON m.origen='PRODUCCION_PARCIAL' AND rep.id=m.origen_id
-      JOIN ordenes_produccion op ON op.id=CASE WHEN m.origen='OT' THEN m.origen_id ELSE rep.orden_produccion_id END
+      JOIN ordenes_produccion op ON op.id=CASE WHEN m.origen IN ('OT','OS') THEN m.origen_id ELSE rep.orden_produccion_id END
       JOIN resultados_produccion rp ON rp.orden_produccion_id=op.id
       JOIN productos pt ON pt.id=rp.producto_terminado_id
       JOIN unidades_medida u ON u.id=d.unidad_medida_id
@@ -418,7 +447,7 @@ const obtenerTrazabilidadInversa = async (
       WHERE d.producto_id=:productoId AND COALESCE(d.lote,d.lote_proveedor)=:lote
         AND (:fechaVencimiento::date IS NULL OR d.fecha_vencimiento=:fechaVencimiento)
         AND d.sentido='SALIDA' AND m.estado='APLICADO'
-        AND ((m.origen='OT' AND op.movimiento_pep_id IS NULL) OR m.origen='PRODUCCION_PARCIAL')
+        AND ((m.origen IN ('OT','OS') AND op.movimiento_pep_id IS NULL) OR m.origen='PRODUCCION_PARCIAL')
       ORDER BY m.fecha,op.numero,rp.lote_pt,d.id`,
       { productoId, lote, fechaVencimiento },
     ),
@@ -486,9 +515,16 @@ const obtenerTrazabilidadInversa = async (
     });
   }
   const advertencias = [];
-  if (!recepciones.length) advertencias.push('No se encontró una recepción para la clave de materia prima consultada.');
-  if (!afectados.length) advertencias.push('No se encontraron consumos de producción aplicados para la clave consultada.');
-  if (recepciones.length > 1) advertencias.push('La clave de materia prima coincide con varias recepciones; no se adjudica un origen único.');
+  if (!recepciones.length)
+    advertencias.push('No se encontró una recepción para la clave de materia prima consultada.');
+  if (!afectados.length)
+    advertencias.push(
+      'No se encontraron consumos de producción aplicados para la clave consultada.',
+    );
+  if (recepciones.length > 1)
+    advertencias.push(
+      'La clave de materia prima coincide con varias recepciones; no se adjudica un origen único.',
+    );
   return {
     metadata: {
       generadoEn: new Date().toISOString(),
@@ -509,7 +545,9 @@ const obtenerTrazabilidadInversa = async (
 };
 
 const obtenerCalidad = async (ordenId, database) => {
-  const inspecciones = await consulta(database, `SELECT i.id,i.estado,i.fecha_inspeccion AS "fechaInspeccion",
+  const inspecciones = await consulta(
+    database,
+    `SELECT i.id,i.estado,i.fecha_inspeccion AS "fechaInspeccion",
     i.fecha_inicio AS "fechaInicio",i.fecha_completada AS "fechaCompletada",i.fecha_cierre AS "fechaCierre",
     i.observaciones,i.producto_id AS "productoId",p.codigo AS "productoCodigo",p.nombre AS "productoNombre",
     i.lote,i.fecha_vencimiento AS "fechaVencimiento",f.id AS "formatoId",f.codigo AS "formatoCodigo",
@@ -521,76 +559,126 @@ const obtenerCalidad = async (ordenId, database) => {
     JOIN formatos_calidad f ON f.id=vf.formato_calidad_id JOIN tipos_inspeccion ti ON ti.id=f.tipo_inspeccion_id
     LEFT JOIN productos p ON p.id=i.producto_id LEFT JOIN usuarios ini ON ini.id=i.iniciada_por
     LEFT JOIN usuarios cie ON cie.id=i.cerrada_por WHERE i.orden_produccion_id=:ordenId
-    ORDER BY i.fecha_inicio,i.id`, { ordenId });
+    ORDER BY i.fecha_inicio,i.id`,
+    { ordenId },
+  );
   if (!inspecciones.length) return [];
   const ids = inspecciones.map((x) => x.id);
-  const [respuestas, checklists, desviaciones, acciones, seguimientos, evidencias, tareas] = await Promise.all([
-    consulta(database, `SELECT ri.*,ri.inspeccion_id AS "inspeccionId",cf.codigo AS "campoCodigo",
+  const [respuestas, checklists, desviaciones, acciones, seguimientos, evidencias, tareas] =
+    await Promise.all([
+      consulta(
+        database,
+        `SELECT ri.*,ri.inspeccion_id AS "inspeccionId",cf.codigo AS "campoCodigo",
       cf.etiqueta AS parametro,cf.valor_minimo AS "criterioMinimo",cf.valor_maximo AS "criterioMaximo",
       um.simbolo AS unidad,tc.codigo AS "tipoCampo",us.id AS "guardadoPorId",us.nombre AS "guardadoPorNombre",
       us.correo AS "guardadoPorCorreo" FROM respuestas_inspeccion ri
       JOIN campos_formato cf ON cf.id=ri.campo_formato_id JOIN tipos_campo tc ON tc.id=cf.tipo_campo_id
       LEFT JOIN unidades_medida um ON um.id=cf.unidad_medida_id LEFT JOIN usuarios us ON us.id=ri.guardado_por
-      WHERE ri.inspeccion_id IN (:ids) ORDER BY ri.fecha_guardado,ri.id`, { ids }),
-    consulta(database, `SELECT rc.*,rc.inspeccion_id AS "inspeccionId",ei.codigo AS "elementoCodigo",
+      WHERE ri.inspeccion_id IN (:ids) ORDER BY ri.fecha_guardado,ri.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT rc.*,rc.inspeccion_id AS "inspeccionId",ei.codigo AS "elementoCodigo",
       ei.nombre AS elemento,ci.codigo AS "criterioCodigo",ci.nombre AS criterio,ci.pregunta,
       ci.resultado_esperado AS "resultadoEsperado",us.id AS "guardadoPorId",us.nombre AS "guardadoPorNombre",
       us.correo AS "guardadoPorCorreo" FROM respuestas_elemento_checklist rc
       JOIN elementos_inspeccion ei ON ei.id=rc.elemento_inspeccion_id
       JOIN criterios_inspeccion ci ON ci.id=rc.criterio_inspeccion_id LEFT JOIN usuarios us ON us.id=rc.guardado_por
-      WHERE rc.inspeccion_id IN (:ids) ORDER BY rc.fecha_guardado,rc.id`, { ids }),
-    consulta(database, `SELECT d.*,d.inspeccion_id AS "inspeccionId",ns.codigo AS "severidadCodigo",
+      WHERE rc.inspeccion_id IN (:ids) ORDER BY rc.fecha_guardado,rc.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT d.*,d.inspeccion_id AS "inspeccionId",ns.codigo AS "severidadCodigo",
       ns.nombre AS "severidadNombre",us.id AS "detectadaPorId",us.nombre AS "detectadaPorNombre",
       us.correo AS "detectadaPorCorreo" FROM desviaciones d LEFT JOIN niveles_severidad ns ON ns.id=d.nivel_severidad_id
       LEFT JOIN usuarios us ON us.id=d.detectada_por WHERE d.inspeccion_id IN (:ids)
-      ORDER BY d.fecha_deteccion,d.id`, { ids }),
-    consulta(database, `SELECT ac.*,ac.desviacion_id AS "desviacionId",ta.codigo AS "tipoAccionCodigo",
+      ORDER BY d.fecha_deteccion,d.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT ac.*,ac.desviacion_id AS "desviacionId",ta.codigo AS "tipoAccionCodigo",
       ta.nombre AS "tipoAccionNombre",us.id AS "responsableUsuarioId",us.nombre AS "responsableNombre",
       us.correo AS "responsableCorreo" FROM acciones_correctivas ac JOIN tipos_accion ta ON ta.id=ac.tipo_accion_id
       LEFT JOIN usuarios us ON us.id=ac.responsable_id WHERE ac.desviacion_id IN
-      (SELECT id FROM desviaciones WHERE inspeccion_id IN (:ids)) ORDER BY ac.fecha_asignacion,ac.id`, { ids }),
-    consulta(database, `SELECT s.*,s.accion_correctiva_id AS "accionCorrectivaId",u.simbolo AS unidad,
+      (SELECT id FROM desviaciones WHERE inspeccion_id IN (:ids)) ORDER BY ac.fecha_asignacion,ac.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT s.*,s.accion_correctiva_id AS "accionCorrectivaId",u.simbolo AS unidad,
       us.id AS "registradoPorId",us.nombre AS "registradoPorNombre",us.correo AS "registradoPorCorreo"
       FROM seguimientos_accion_correctiva s LEFT JOIN unidades_medida u ON u.id=s.unidad_medida_id
       LEFT JOIN usuarios us ON us.id=s.registrado_por WHERE s.accion_correctiva_id IN
       (SELECT ac.id FROM acciones_correctivas ac JOIN desviaciones d ON d.id=ac.desviacion_id WHERE d.inspeccion_id IN (:ids))
-      ORDER BY s.fecha_registro,s.id`, { ids }),
-    consulta(database, `SELECT e.*,e.accion_correctiva_id AS "accionCorrectivaId",e.seguimiento_accion_correctiva_id AS "seguimientoId",
+      ORDER BY s.fecha_registro,s.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT e.*,e.accion_correctiva_id AS "accionCorrectivaId",e.seguimiento_accion_correctiva_id AS "seguimientoId",
       e.tarea_accion_correctiva_id AS "tareaId",us.id AS "subidoPorId",us.nombre AS "subidoPorNombre",
       us.correo AS "subidoPorCorreo" FROM evidencias_accion_correctiva e LEFT JOIN usuarios us ON us.id=e.subido_por
       WHERE e.accion_correctiva_id IN (SELECT ac.id FROM acciones_correctivas ac JOIN desviaciones d ON d.id=ac.desviacion_id
-      WHERE d.inspeccion_id IN (:ids)) ORDER BY e.fecha_carga,e.id`, { ids }),
-    consulta(database, `SELECT t.*,t.accion_correctiva_id AS "accionCorrectivaId",us.id AS "asignadoId",
+      WHERE d.inspeccion_id IN (:ids)) ORDER BY e.fecha_carga,e.id`,
+        { ids },
+      ),
+      consulta(
+        database,
+        `SELECT t.*,t.accion_correctiva_id AS "accionCorrectivaId",us.id AS "asignadoId",
       us.nombre AS "asignadoNombre",us.correo AS "asignadoCorreo" FROM tareas_accion_correctiva t
       LEFT JOIN usuarios us ON us.id=t.usuario_asignado_id WHERE t.accion_correctiva_id IN
-      (SELECT ac.id FROM acciones_correctivas ac JOIN desviaciones d ON d.id=ac.desviacion_id WHERE d.inspeccion_id IN (:ids))`, { ids }),
-  ]);
+      (SELECT ac.id FROM acciones_correctivas ac JOIN desviaciones d ON d.id=ac.desviacion_id WHERE d.inspeccion_id IN (:ids))`,
+        { ids },
+      ),
+    ]);
   return inspecciones.map((inspeccion) => {
     const desv = desviaciones.filter((x) => x.inspeccionId === inspeccion.id);
     return {
       ...inspeccion,
-      iniciadaPor: usuario(inspeccion.iniciadaPorId, inspeccion.iniciadaPorNombre, inspeccion.iniciadaPorCorreo),
-      cerradaPor: usuario(inspeccion.cerradaPorId, inspeccion.cerradaPorNombre, inspeccion.cerradaPorCorreo),
+      iniciadaPor: usuario(
+        inspeccion.iniciadaPorId,
+        inspeccion.iniciadaPorNombre,
+        inspeccion.iniciadaPorCorreo,
+      ),
+      cerradaPor: usuario(
+        inspeccion.cerradaPorId,
+        inspeccion.cerradaPorNombre,
+        inspeccion.cerradaPorCorreo,
+      ),
       resultadoConsolidado: ['CERRADA', 'CERRADA_INCOMPLETA'].includes(inspeccion.estado)
-        ? desv.length ? 'NO_CUMPLE' : 'CUMPLE' : 'PENDIENTE',
-      respuestas: respuestas.filter((x) => x.inspeccionId === inspeccion.id).map((x) => ({
-        ...x,
-        criterioMinimo: numero(x.criterioMinimo), criterioMaximo: numero(x.criterioMaximo),
-        guardadoPor: usuario(x.guardadoPorId, x.guardadoPorNombre, x.guardadoPorCorreo),
-      })),
-      checklists: checklists.filter((x) => x.inspeccionId === inspeccion.id).map((x) => ({
-        ...x, guardadoPor: usuario(x.guardadoPorId, x.guardadoPorNombre, x.guardadoPorCorreo),
-      })),
+        ? desv.length
+          ? 'NO_CUMPLE'
+          : 'CUMPLE'
+        : 'PENDIENTE',
+      respuestas: respuestas
+        .filter((x) => x.inspeccionId === inspeccion.id)
+        .map((x) => ({
+          ...x,
+          criterioMinimo: numero(x.criterioMinimo),
+          criterioMaximo: numero(x.criterioMaximo),
+          guardadoPor: usuario(x.guardadoPorId, x.guardadoPorNombre, x.guardadoPorCorreo),
+        })),
+      checklists: checklists
+        .filter((x) => x.inspeccionId === inspeccion.id)
+        .map((x) => ({
+          ...x,
+          guardadoPor: usuario(x.guardadoPorId, x.guardadoPorNombre, x.guardadoPorCorreo),
+        })),
       desviaciones: desv.map((d) => ({
         ...d,
         detectadaPor: usuario(d.detectadaPorId, d.detectadaPorNombre, d.detectadaPorCorreo),
-        accionesCorrectivas: acciones.filter((a) => a.desviacionId === d.id).map((a) => ({
-          ...a,
-          responsable: usuario(a.responsableUsuarioId, a.responsableNombre, a.responsableCorreo),
-          tarea: tareas.find((t) => t.accionCorrectivaId === a.id) || null,
-          seguimientos: seguimientos.filter((s) => s.accionCorrectivaId === a.id),
-          evidencias: evidencias.filter((e) => e.accionCorrectivaId === a.id),
-        })),
+        accionesCorrectivas: acciones
+          .filter((a) => a.desviacionId === d.id)
+          .map((a) => ({
+            ...a,
+            responsable: usuario(a.responsableUsuarioId, a.responsableNombre, a.responsableCorreo),
+            tarea: tareas.find((t) => t.accionCorrectivaId === a.id) || null,
+            seguimientos: seguimientos.filter((s) => s.accionCorrectivaId === a.id),
+            evidencias: evidencias.filter((e) => e.accionCorrectivaId === a.id),
+          })),
       })),
     };
   });
@@ -611,53 +699,133 @@ const obtenerInforme = async (lote, filtros = {}, database = sequelize) => {
   const cabeceras = await obtenerCabeceras(lote, filtros, database);
   if (!cabeceras.length) throw new ApiError('Lote de producto terminado no encontrado', 404);
   if (cabeceras.length > 1) {
-    throw new ApiError('El lote coincide con más de un producto u orden; especifique productoId u ordenProduccionId', 409, {
-      coincidencias: cabeceras.map((x) => ({ ordenProduccionId: x.ordenProduccionId, ordenNumero: x.ordenNumero, productoId: x.productoId, productoCodigo: x.productoCodigo })),
-    });
+    throw new ApiError(
+      'El lote coincide con más de un producto u orden; especifique productoId u ordenProduccionId',
+      409,
+      {
+        coincidencias: cabeceras.map((x) => ({
+          ordenProduccionId: x.ordenProduccionId,
+          ordenNumero: x.ordenNumero,
+          productoId: x.productoId,
+          productoCodigo: x.productoCodigo,
+        })),
+      },
+    );
   }
   const c = cabeceras[0];
   const esParcial = Boolean(c.movimientoPepId);
-  const [consumosRaw, mermasRaw, parcialesRaw, movimientosPt, calidad, trazabilidadAdelante] = await Promise.all([
-    obtenerConsumos(c.ordenProduccionId, esParcial, database),
-    obtenerMermas(c.ordenProduccionId, database),
-    obtenerParciales(c.ordenProduccionId, database),
-    obtenerMovimientosPt(c.productoId, c.lote, c.ordenProduccionId, database),
-    obtenerCalidad(c.ordenProduccionId, database),
-    obtenerTrazabilidadAdelante(
-      c.productoId,
-      c.lote,
-      c.fechaVencimientoFinal,
-      c.ordenProduccionId,
-      database,
-    ),
-  ]);
+  const [consumosRaw, mermasRaw, parcialesRaw, movimientosPt, calidad, trazabilidadAdelante] =
+    await Promise.all([
+      obtenerConsumos(c.ordenProduccionId, esParcial, database),
+      obtenerMermas(c.ordenProduccionId, database),
+      obtenerParciales(c.ordenProduccionId, database),
+      obtenerMovimientosPt(c.productoId, c.lote, c.ordenProduccionId, database),
+      obtenerCalidad(c.ordenProduccionId, database),
+      obtenerTrazabilidadAdelante(
+        c.productoId,
+        c.lote,
+        c.fechaVencimientoFinal,
+        c.ordenProduccionId,
+        database,
+      ),
+    ]);
   const vinculos = await obtenerRecepcionesOrigen(consumosRaw, database);
-  const recepcionIds = [...new Set(vinculos.flatMap((x) => x.recepciones.map((r) => r.recepcionId)))];
+  const recepcionIds = [
+    ...new Set(vinculos.flatMap((x) => x.recepciones.map((r) => r.recepcionId))),
+  ];
   const controlesRecepcion = await obtenerControlesRecepcion(recepcionIds, database);
-  const consumos = consumosRaw.map((x) => ({ ...x, cantidad: numero(x.cantidad), trazabilidadRecepcion: vinculos.find((v) => v.detalleMovimientoId === x.detalleMovimientoId) }));
-  const mermas = mermasRaw.map((x) => ({ ...x, cantidad: numero(x.cantidad), responsable: usuario(x.usuarioId, x.usuarioNombre, x.usuarioCorreo) }));
-  const parciales = parcialesRaw.map((x) => ({ ...x, cantidad: numero(x.cantidad), responsable: usuario(x.usuarioId, x.usuarioNombre, x.usuarioCorreo) }));
+  const consumos = consumosRaw.map((x) => ({
+    ...x,
+    cantidad: numero(x.cantidad),
+    trazabilidadRecepcion: vinculos.find((v) => v.detalleMovimientoId === x.detalleMovimientoId),
+  }));
+  const mermas = mermasRaw.map((x) => ({
+    ...x,
+    cantidad: numero(x.cantidad),
+    responsable: usuario(x.usuarioId, x.usuarioNombre, x.usuarioCorreo),
+  }));
+  const parciales = parcialesRaw.map((x) => ({
+    ...x,
+    cantidad: numero(x.cantidad),
+    responsable: usuario(x.usuarioId, x.usuarioNombre, x.usuarioCorreo),
+  }));
   const advertencias = [];
-  if (!consumos.length) advertencias.push('No se encontraron movimientos de consumo aplicados para la orden.');
-  if (vinculos.some((x) => x.estadoVinculo === 'AMBIGUO')) advertencias.push('Una o más materias primas tienen varias recepciones candidatas para la misma clave de inventario.');
-  if (vinculos.some((x) => x.estadoVinculo === 'NO_ENCONTRADO')) advertencias.push('Una o más materias primas no pudieron vincularse con una recepción terminada.');
+  if (!consumos.length)
+    advertencias.push('No se encontraron movimientos de consumo aplicados para la orden.');
+  if (vinculos.some((x) => x.estadoVinculo === 'AMBIGUO'))
+    advertencias.push(
+      'Una o más materias primas tienen varias recepciones candidatas para la misma clave de inventario.',
+    );
+  if (vinculos.some((x) => x.estadoVinculo === 'NO_ENCONTRADO'))
+    advertencias.push(
+      'Una o más materias primas no pudieron vincularse con una recepción terminada.',
+    );
   if (!calidad.length) advertencias.push('La orden no tiene inspecciones del motor de Calidad.');
   return {
-    metadata: { generadoEn: new Date().toISOString(), soloLectura: true, criterioLoteInventario: 'COALESCE(lote,loteProveedor)', advertencias },
+    metadata: {
+      generadoEn: new Date().toISOString(),
+      soloLectura: true,
+      criterioLoteInventario: 'COALESCE(lote,loteProveedor)',
+      advertencias,
+    },
     identificacion: {
       lote: c.lote,
-      producto: { id: c.productoId, codigo: c.productoCodigo, nombre: c.productoNombre, descripcion: c.productoDescripcion },
-      ordenProduccion: { id: c.ordenProduccionId, numero: c.ordenNumero, estado: c.estadoOrden, fecha: c.fechaOrden, fechaInicio: c.fechaInicio, fechaSalidaMateriasPrimas: c.fechaSalidaMp, fechaFinalizacion: c.fechaFinalizacion, observaciones: c.ordenObservaciones, modalidad: esParcial ? 'PARCIAL_PEP' : 'CONVENCIONAL' },
-      cantidadPlaneada: numero(c.cantidadPlaneada), cantidadProducida: numero(c.cantidadProducida),
-      unidadMedida: { id: c.unidadMedidaId, codigo: c.unidadCodigo, nombre: c.unidadNombre, simbolo: c.unidadSimbolo },
-      fechaVencimientoSugerida: c.fechaVencimientoSugerida, fechaVencimientoFinal: c.fechaVencimientoFinal,
-      bodegaDestino: c.bodegaDestinoId ? { id: c.bodegaDestinoId, codigo: c.bodegaDestinoCodigo, nombre: c.bodegaDestinoNombre } : null,
-      responsables: { orden: usuario(c.responsableId, c.responsableNombre, c.responsableCorreo), inicio: usuario(c.usuarioInicioId, c.usuarioInicioNombre, c.usuarioInicioCorreo), salidaMateriasPrimas: usuario(c.usuarioSalidaId, c.usuarioSalidaNombre, c.usuarioSalidaCorreo), finalizacion: usuario(c.usuarioFinalizacionId, c.usuarioFinalizacionNombre, c.usuarioFinalizacionCorreo) },
+      producto: {
+        id: c.productoId,
+        codigo: c.productoCodigo,
+        nombre: c.productoNombre,
+        descripcion: c.productoDescripcion,
+      },
+      ordenProduccion: {
+        id: c.ordenProduccionId,
+        numero: c.ordenNumero,
+        estado: c.estadoOrden,
+        fecha: c.fechaOrden,
+        fechaInicio: c.fechaInicio,
+        fechaSalidaMateriasPrimas: c.fechaSalidaMp,
+        fechaFinalizacion: c.fechaFinalizacion,
+        observaciones: c.ordenObservaciones,
+        modalidad: esParcial ? 'PARCIAL_PEP' : 'CONVENCIONAL',
+      },
+      cantidadPlaneada: numero(c.cantidadPlaneada),
+      cantidadProducida: numero(c.cantidadProducida),
+      unidadMedida: {
+        id: c.unidadMedidaId,
+        codigo: c.unidadCodigo,
+        nombre: c.unidadNombre,
+        simbolo: c.unidadSimbolo,
+      },
+      fechaVencimientoSugerida: c.fechaVencimientoSugerida,
+      fechaVencimientoFinal: c.fechaVencimientoFinal,
+      bodegaDestino: c.bodegaDestinoId
+        ? { id: c.bodegaDestinoId, codigo: c.bodegaDestinoCodigo, nombre: c.bodegaDestinoNombre }
+        : null,
+      responsables: {
+        orden: usuario(c.responsableId, c.responsableNombre, c.responsableCorreo),
+        inicio: usuario(c.usuarioInicioId, c.usuarioInicioNombre, c.usuarioInicioCorreo),
+        salidaMateriasPrimas: usuario(
+          c.usuarioSalidaId,
+          c.usuarioSalidaNombre,
+          c.usuarioSalidaCorreo,
+        ),
+        finalizacion: usuario(
+          c.usuarioFinalizacionId,
+          c.usuarioFinalizacionNombre,
+          c.usuarioFinalizacionCorreo,
+        ),
+      },
     },
     trazabilidadMateriasPrimas: { consumos, controlesRecepcion },
-    procesoProduccion: { modalidad: esParcial ? 'PARCIAL_PEP' : 'CONVENCIONAL', reportesParciales: parciales, mermas },
+    procesoProduccion: {
+      modalidad: esParcial ? 'PARCIAL_PEP' : 'CONVENCIONAL',
+      reportesParciales: parciales,
+      mermas,
+    },
     calidad: { resumen: resumenCalidad(calidad), inspecciones: calidad },
-    movimientosProductoTerminado: movimientosPt.map((x) => ({ ...x, cantidad: numero(x.cantidad) })),
+    movimientosProductoTerminado: movimientosPt.map((x) => ({
+      ...x,
+      cantidad: numero(x.cantidad),
+    })),
     trazabilidadHaciaAdelante: trazabilidadAdelante,
   };
 };

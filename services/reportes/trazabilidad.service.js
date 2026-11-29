@@ -49,7 +49,7 @@ const CONSULTAS = {
     LEFT JOIN pedidos_rel po ON po.id = ds.pedido_venta_id
     ORDER BY d.fecha, d.numero_documento, d.id`,
   produccion: `
-    SELECT o.id, o.numero AS ot, o.estado, o.fecha, o.fecha_inicio, o.fecha_finalizacion,
+    SELECT o.id, o.numero AS ot, o.tipo_orden AS tipo_orden, o.estado, o.fecha, o.fecha_inicio, o.fecha_finalizacion,
       p.codigo AS producto_codigo, p.nombre AS producto, COALESCE(r.cantidad_planeada, od.cantidad) AS cantidad_planeada,
       r.cantidad_producida, u.simbolo AS unidad, r.lote_pt AS lote,
       r.fecha_vencimiento_final AS fecha_vencimiento, b.nombre AS bodega
@@ -96,7 +96,7 @@ const CONSULTAS = {
     LEFT JOIN bodegas bd ON bd.id = s.bodega_destino_id
     ORDER BY s.fecha_solicitud, s.id`,
   mermas: `
-    SELECT m.id, o.numero AS ot, m.tipo_merma AS tipo, p.codigo AS producto_codigo,
+    SELECT m.id, o.numero AS ot, CASE WHEN p.tipo_producto='SE' AND m.tipo_merma='PT' THEN 'SE' ELSE m.tipo_merma END AS tipo, p.codigo AS producto_codigo,
       p.nombre AS producto, m.cantidad, u.simbolo AS unidad, mm.nombre AS motivo,
       m.observacion, us.nombre AS usuario, m.fecha
     FROM mermas_produccion m JOIN ordenes o ON o.id = m.orden_produccion_id
@@ -150,7 +150,7 @@ const CONSULTAS = {
     SELECT m.id::text, m.fecha, CASE WHEN v.etapa = 'INICIAL' THEN 'Salida MP'
       WHEN v.etapa = 'INGRESO_PEP' THEN 'Ingreso PEP'
       WHEN v.etapa = 'CONSUMO_PEP' THEN 'Consumo PEP'
-      WHEN v.etapa = 'ENTRADA_PT' THEN 'Entrada PT' ELSE v.etapa END, m.numero_documento
+      WHEN v.etapa = 'ENTRADA_PT' THEN CASE WHEN m.tipo_documento='ES' THEN 'Entrada SE (ES)' ELSE 'Entrada PT' END ELSE v.etapa END, m.numero_documento
     FROM movimientos_ot v JOIN movimientos_inventario m ON m.id = v.movimiento_id
     UNION ALL
     SELECT id::text || '-inicio', fecha_inicio, 'Inicio producción', numero

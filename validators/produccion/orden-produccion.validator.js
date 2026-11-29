@@ -1,6 +1,7 @@
 const { body, param, query } = require('express-validator');
 
 const detalles = [
+  body('tipoOrden').optional().isIn(['OP', 'OS']),
   body('observaciones').optional({ nullable: true }).isString().isLength({ max: 2000 }),
   body('detalles')
     .isArray({ min: 1 })
@@ -16,6 +17,7 @@ const detalles = [
 exports.idOrdenValidator = [param('id').isUUID().withMessage('La orden no es válida')];
 exports.guardarOrdenValidator = detalles;
 exports.listarOrdenesValidator = [
+  query('tipoOrden').optional().isIn(['OP', 'OS']),
   query('estado')
     .optional()
     .isIn([

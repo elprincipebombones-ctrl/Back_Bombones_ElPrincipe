@@ -6,6 +6,8 @@ const validar = require('../../middleware/validar');
 const formula = require('../../controllers/produccion/formula.controller');
 const orden = require('../../controllers/produccion/orden-produccion.controller');
 const control = require('../../controllers/produccion/control-produccion.controller');
+const dashboard = require('../../controllers/produccion/dashboard-produccion.controller');
+const { resumenValidator } = require('../../validators/produccion/dashboard-produccion.validator');
 const {
   productoTerminadoIdValidator,
   guardarFormulaValidator,
@@ -33,6 +35,35 @@ const router = Router();
 
 router.use(auth);
 router.use(require('./solicitudes-mp.routes'));
+
+/**
+ * @swagger
+ * /api/produccion/dashboard/resumen:
+ *   get:
+ *     tags: [Producción - Control]
+ *     summary: Órdenes registradas y terminadas del mes, y producción activa actual
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: anio
+ *         required: true
+ *         schema: { type: integer, minimum: 1900, maximum: 2200 }
+ *       - in: query
+ *         name: mes
+ *         required: true
+ *         schema: { type: integer, minimum: 1, maximum: 12 }
+ *     responses:
+ *       200:
+ *         description: Totales OP y OS de producción
+ */
+router.get(
+  '/dashboard/resumen',
+  permiso('produccion.ver', 'produccion.control.ver'),
+  resumenValidator,
+  validar,
+  dashboard.resumen,
+);
 
 /**
  * @swagger

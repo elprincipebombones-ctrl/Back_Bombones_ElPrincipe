@@ -6,13 +6,13 @@ const { verificarDisponible } = require('./bloqueos.service');
 const error = (message, status = 422) => Object.assign(new Error(message), { status });
 const texto = (value) => (typeof value === 'string' ? value.trim() || null : null);
 function miles(value, signed = false) {
+  const s = String(value).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1');
   if (
     !['string', 'number'].includes(typeof value) ||
-    !(signed ? /^-?\d{1,12}(\.\d{1,3})?$/ : /^\d{1,12}(\.\d{1,3})?$/).test(String(value))
+    !(signed ? /^-?\d{1,12}(\.\d{1,3})?$/ : /^\d{1,12}(\.\d{1,3})?$/).test(s)
   )
     throw error('Cantidad inválida: máximo 12 enteros y 3 decimales');
-  const s = String(value),
-    negativo = s.startsWith('-');
+  const negativo = s.startsWith('-');
   const [entero, decimal = ''] = s.replace('-', '').split('.');
   return (BigInt(entero) * 1000n + BigInt(decimal.padEnd(3, '0'))) * (negativo ? -1n : 1n);
 }
@@ -33,7 +33,7 @@ async function saldo(bodegaId, linea, transaction) {
   const [r] = await db.query(
     `WITH d AS (
     SELECT d.*,m.estado,m.fecha,m.tipo_documento,
-      CASE WHEN m.tipo_documento IN ('EN','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END AS signo
+      CASE WHEN m.tipo_documento IN ('EN','ES','AJN','TRN') THEN 1 WHEN m.tipo_documento IN ('SA','AJS','TRS') THEN -1 WHEN d.sentido='ENTRADA' THEN 1 WHEN d.sentido='SALIDA' THEN -1 ELSE 0 END AS signo
     FROM detalle_movimiento d JOIN movimientos_inventario m ON m.id=d.movimiento_inventario_id
     WHERE m.bodega_id=:bodegaId AND d.producto_id=:productoId AND d.unidad_medida_id=:unidadMedidaId
       AND m.estado='APLICADO' AND m.fecha<=clock_timestamp()
@@ -106,7 +106,11 @@ async function obtener(id, transaction) {
   const op = await models.OperacionInventario.findByPk(id, {
     include: [
       { model: models.Bodega, as: 'bodega' },
-      { model: models.Usuario, as: 'usuarioAplicacion', attributes: ['id', 'usuario', 'nombre', 'correo'] },
+      {
+        model: models.Usuario,
+        as: 'usuarioAplicacion',
+        attributes: ['id', 'usuario', 'nombre', 'correo'],
+      },
       {
         model: models.LineaOperacionInventario,
         as: 'detalles',
@@ -245,7 +249,7 @@ async function documento(op, lineas, tipoDocumento, bodegaId, usuarioId, transac
       cantidad: decimal(
         miles(l.cantidad, true) < 0n ? -miles(l.cantidad, true) : miles(l.cantidad, true),
       ),
-      sentido: ['EN', 'AJN', 'TRN'].includes(tipoDocumento) ? 'ENTRADA' : 'SALIDA',
+      sentido: ['EN', 'ES', 'AJN', 'TRN'].includes(tipoDocumento) ? 'ENTRADA' : 'SALIDA',
       lote: l.lote,
       loteProveedor: l.lote,
       fechaVencimiento: l.fechaVencimiento,

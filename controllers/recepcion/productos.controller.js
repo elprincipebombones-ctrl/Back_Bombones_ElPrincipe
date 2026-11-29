@@ -37,7 +37,7 @@ const esMpCarnica = (tipoProducto, categoria) =>
 const generarCodigo = async (tipoProducto, transaction) => {
   const esProductoTerminado = tipoProducto === 'PT';
   const secuencia = esProductoTerminado ? 'productos_codigo_pt_seq' : 'productos_codigo_mp_seq';
-  const prefijo = esProductoTerminado ? 'PT' : 'MP';
+  const prefijo = tipoProducto === 'SE' ? 'SE' : esProductoTerminado ? 'PT' : 'MP';
   const [resultado] = await sequelize.query(`SELECT nextval('${secuencia}') AS consecutivo`, {
     type: QueryTypes.SELECT,
     transaction,
@@ -45,7 +45,8 @@ const generarCodigo = async (tipoProducto, transaction) => {
   return `${prefijo}-${String(resultado.consecutivo).padStart(5, '0')}`;
 };
 
-const familiaCodigo = (tipoProducto) => (tipoProducto === 'PT' ? 'PT' : 'MP');
+const familiaCodigo = (tipoProducto) =>
+  tipoProducto === 'SE' ? 'SE' : tipoProducto === 'PT' ? 'PT' : 'MP';
 
 exports.listar = async (req, res, next) => {
   try {
@@ -54,7 +55,7 @@ exports.listar = async (req, res, next) => {
       .split(',')
       .map((tipo) => tipo.trim().toUpperCase())
       .filter(Boolean);
-    const tiposValidos = ['MP', 'INSUMO', 'EMPAQUE', 'PT'];
+    const tiposValidos = ['MP', 'INSUMO', 'EMPAQUE', 'PT', 'SE'];
 
     if (tiposSolicitados.some((tipo) => !tiposValidos.includes(tipo))) {
       return fail(res, 'El tipo de producto solicitado no es válido', 400);

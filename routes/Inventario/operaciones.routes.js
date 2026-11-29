@@ -48,6 +48,7 @@ router.get(
   query('categoriaProductoId').optional().isUUID(),
   query('codigo').optional().isString().isLength({ max: 50 }),
   query('tipoProducto').optional().isIn(TIPOS_PRODUCTO),
+  query('soloConSaldo').optional().isBoolean(),
   query('estadoStock')
     .optional()
     .isIn(['AGOTADO', 'CRITICO', 'BAJO', 'NORMAL', 'SIN_CONFIGURAR', 'INDETERMINADO']),

@@ -1,7 +1,7 @@
 // Relaciones documentales reales. Un lote compartido no atribuye consumos entre
 // parciales: la cantidad utilizada se conserva por su movimiento de salida.
 module.exports = `
-WITH raiz AS (
+WITH RECURSIVE raiz AS (
   SELECT :tipo::text AS tipo, :valor::text AS valor,
          :producto::text AS producto, :lote::text AS lote
 ),
@@ -33,8 +33,9 @@ pares_raiz AS (
   CROSS JOIN raiz r WHERE r.tipo = 'recepcion' AND rc.numero = r.valor
 ),
 vinculos_ot AS (
-  SELECT id AS orden_id, movimiento_salida_id AS movimiento_id, 'INICIAL' AS etapa
-  FROM ordenes_produccion WHERE movimiento_salida_id IS NOT NULL
+  SELECT o.id AS orden_id, m.id AS movimiento_id, 'INICIAL' AS etapa
+  FROM ordenes_produccion o JOIN movimientos_inventario m ON m.id=o.movimiento_salida_id
+    OR (m.origen IN ('OT','OS') AND m.origen_id=o.id AND m.tipo_documento='SA')
   UNION ALL
   SELECT id, movimiento_pep_id, 'INGRESO_PEP'
   FROM ordenes_produccion WHERE movimiento_pep_id IS NOT NULL
@@ -54,7 +55,7 @@ vinculos_ot AS (
   SELECT orden_produccion_id, movimiento_entrada_id, tipo
   FROM solicitudes_movimiento_ot WHERE estado = 'ATENDIDA' AND movimiento_entrada_id IS NOT NULL
 ),
-ordenes AS (
+ordenes_base AS (
   SELECT o.* FROM ordenes_produccion o CROSS JOIN raiz r
   WHERE (r.tipo = 'ot' AND o.numero = r.valor)
      OR (r.tipo = 'pt' AND EXISTS (
@@ -71,6 +72,24 @@ ordenes AS (
          AND ((p.tipo_producto = 'PT' AND v.etapa = 'ENTRADA_PT')
            OR (p.tipo_producto <> 'PT' AND r.tipo IN ('mp', 'recepcion')))
      )
+),
+enlaces_ordenes AS (
+  SELECT DISTINCT origen.orden_id AS anterior, destino.orden_id AS siguiente
+  FROM vinculos_ot origen JOIN detalle_movimiento fabricado ON fabricado.movimiento_inventario_id=origen.movimiento_id
+  JOIN detalle_movimiento consumido ON consumido.producto_id=fabricado.producto_id
+    AND consumido.lote=fabricado.lote AND consumido.unidad_medida_id=fabricado.unidad_medida_id
+    AND consumido.fecha_vencimiento IS NOT DISTINCT FROM fabricado.fecha_vencimiento
+  JOIN vinculos_ot destino ON destino.movimiento_id=consumido.movimiento_inventario_id
+  WHERE origen.etapa='ENTRADA_PT' AND destino.etapa IN ('INICIAL','CONSUMO_PEP') AND origen.orden_id<>destino.orden_id
+),
+ids_ordenes(id) AS (
+  SELECT id FROM ordenes_base
+  UNION
+  SELECT CASE WHEN e.anterior=i.id THEN e.siguiente ELSE e.anterior END
+  FROM ids_ordenes i JOIN enlaces_ordenes e ON e.anterior=i.id OR e.siguiente=i.id
+),
+ordenes AS (
+  SELECT o.* FROM ordenes_produccion o JOIN ids_ordenes i ON i.id=o.id
 ),
 movimientos_ot AS (
   SELECT DISTINCT v.* FROM vinculos_ot v JOIN ordenes o ON o.id = v.orden_id
