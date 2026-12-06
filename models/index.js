@@ -1404,6 +1404,14 @@ db.InventarioEventoAuditoria.belongsTo(db.InventarioBloqueoLote, {
   foreignKey: 'bloqueoId',
   as: 'bloqueo',
 });
+for (const [model, foreignKey, as] of [
+  [db.OrdenProduccion, 'ordenProduccionId', 'orden'],
+  [db.FormatoCalidad, 'formatoCalidadId', 'formato'],
+  [db.Producto, 'productoId', 'producto'],
+  [db.Usuario, 'solicitadaPor', 'solicitante'],
+  [db.Inspeccion, 'inspeccionId', 'inspeccion'],
+]) db.SolicitudInspeccionProduccion.belongsTo(model, { foreignKey, as });
+
 db.sequelize = sequelize;
 
 module.exports = db;

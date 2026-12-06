@@ -1,3 +1,4 @@
+const { obtenerEstadosCalidad } = require('../../services/produccion/estado-calidad.service');
 const { Op } = require('sequelize');
 
 const sequelize = require('../../database/database');
@@ -66,7 +67,11 @@ exports.listarOrdenes = async (req, res, next) => {
       ],
       subQuery: false,
     });
-    return ok(res, ordenes);
+    const estados = await obtenerEstadosCalidad(ordenes.map((o) => o.id));
+    return ok(
+      res,
+      ordenes.map((o) => ({ ...o.toJSON(), estadoCalidad: estados.get(o.id) })),
+    );
   } catch (error) {
     return next(error);
   }

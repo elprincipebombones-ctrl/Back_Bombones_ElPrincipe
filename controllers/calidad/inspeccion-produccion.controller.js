@@ -5,6 +5,9 @@ const {
   iniciar,
   listarInspecciones,
   obtenerContexto,
+  solicitar,
+  listarSolicitudes,
+  atenderSolicitud,
 } = require('../../services/calidad/inspecciones-produccion.service');
 
 exports.formatos = async (_req, res, next) => {
@@ -44,6 +47,40 @@ exports.iniciar = async (req, res, next) => {
       }),
     );
     return created(res, inspeccion, 'Inspección de producción iniciada');
+  } catch (error) {
+    return next(error);
+  }
+};
+
+exports.solicitar = async (req, res, next) => {
+  try {
+    const solicitud = await sequelize.transaction((transaction) =>
+      solicitar({
+        ordenId: req.params.ordenId,
+        formatoId: req.body.formatoId,
+        productoId: req.body.productoId || null,
+        usuarioId: req.usuario.id,
+        transaction,
+      }),
+    );
+    return ok(res, solicitud, 'La inspección ya fue solicitada al área de Calidad');
+  } catch (error) {
+    return next(error);
+  }
+};
+exports.solicitudes = async (_req, res, next) => {
+  try {
+    return ok(res, await listarSolicitudes());
+  } catch (error) {
+    return next(error);
+  }
+};
+exports.atender = async (req, res, next) => {
+  try {
+    const inspeccion = await sequelize.transaction((transaction) =>
+      atenderSolicitud(req.params.solicitudId, req.usuario.id, transaction),
+    );
+    return ok(res, inspeccion, 'Inspección iniciada por Calidad');
   } catch (error) {
     return next(error);
   }

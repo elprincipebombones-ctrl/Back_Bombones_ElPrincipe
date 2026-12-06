@@ -6,6 +6,8 @@ const validar = require('../../middleware/validar');
 const formula = require('../../controllers/produccion/formula.controller');
 const orden = require('../../controllers/produccion/orden-produccion.controller');
 const control = require('../../controllers/produccion/control-produccion.controller');
+const calidadProduccion = require('../../controllers/calidad/inspeccion-produccion.controller');
+const validacionCalidad = require('../../validators/calidad/produccion.validator');
 const dashboard = require('../../controllers/produccion/dashboard-produccion.controller');
 const { resumenValidator } = require('../../validators/produccion/dashboard-produccion.validator');
 const {
@@ -34,6 +36,21 @@ const {
 const router = Router();
 
 router.use(auth);
+// La solicitud pertenece al flujo PCC: no requiere permisos de ejecución de Calidad.
+router.get(
+  '/control/ordenes/:ordenId/calidad',
+  permiso('produccion.control.ver'),
+  validacionCalidad.ordenValidator,
+  validar,
+  calidadProduccion.contexto,
+);
+router.post(
+  '/control/ordenes/:ordenId/calidad/solicitudes',
+  permiso('produccion.control.ver'),
+  validacionCalidad.iniciarValidator,
+  validar,
+  calidadProduccion.solicitar,
+);
 router.use(require('./solicitudes-mp.routes'));
 
 /**

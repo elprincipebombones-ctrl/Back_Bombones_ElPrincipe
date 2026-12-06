@@ -803,6 +803,18 @@ router.use(
 // Ejecución de inspecciones
 const inspeccion = require('../../controllers/calidad/inspeccion.controller');
 const inspeccionProduccion = require('../../controllers/calidad/inspeccion-produccion.controller');
+router.get(
+  '/produccion/solicitudes',
+  permiso('inspecciones.ver'),
+  inspeccionProduccion.solicitudes,
+);
+router.post(
+  '/produccion/solicitudes/:solicitudId/atender',
+  permiso('inspecciones.crear'),
+  produccionCalidad.solicitudValidator,
+  validar,
+  inspeccionProduccion.atender,
+);
 const respuesta = require('../../controllers/calidad/respuesta-inspeccion.controller');
 const respuestaChecklist = require('../../controllers/calidad/respuesta-checklist.controller');
 /**

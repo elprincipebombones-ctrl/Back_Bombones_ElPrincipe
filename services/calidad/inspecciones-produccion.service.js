@@ -10,19 +10,24 @@ const {
   UnidadMedida,
   Usuario,
   VersionFormato,
+  SolicitudInspeccionProduccion,
 } = require('../../models');
+const { obtenerEstadoCalidad } = require('../produccion/estado-calidad.service');
 const { ApiError } = require('../../utils/ApiError');
 const { fechaActual } = require('./bloqueo-diario.service');
 
 const usuarioPublico = ['id', 'nombre', 'correo'];
 
-const obtenerOrden = async (ordenId, transaction, bloquear = false) => {
+const obtenerOrden = async (ordenId, transaction, bloquear = false, soloEnProduccion = false) => {
   const orden = await OrdenProduccion.findByPk(ordenId, {
     transaction,
     ...(bloquear ? { lock: transaction.LOCK.UPDATE } : {}),
   });
   if (!orden) throw new ApiError('Orden de producción no encontrada', 404);
-  if (orden.estado !== 'EN_PRODUCCION') {
+  if (
+    (soloEnProduccion && orden.estado !== 'EN_PRODUCCION') ||
+    !['LISTA_PRODUCCION', 'EN_PRODUCCION', 'FINALIZADA'].includes(orden.estado)
+  ) {
     throw new ApiError('La pestaña Calidad solo está disponible para OT en producción', 409);
   }
   const detalles = await OrdenProduccionDetalle.findAll({
@@ -86,11 +91,8 @@ const listarInspecciones = async (ordenId) => {
   });
   return inspecciones.map((registro) => {
     const data = registro.toJSON();
-    data.resultado = ['CERRADA', 'CERRADA_INCOMPLETA'].includes(data.estado)
-      ? data.desviaciones?.length
-        ? 'NO_CUMPLE'
-        : 'CUMPLE'
-      : null;
+    data.resultado =
+      data.estado === 'CERRADA' ? (data.desviaciones?.length ? 'NO_CUMPLE' : 'CUMPLE') : null;
     return data;
   });
 };
@@ -112,20 +114,22 @@ const obtenerContexto = async (ordenId) => {
     const ejecuciones = inspecciones.filter(
       (inspeccion) => inspeccion.version?.formato?.id === formato.id,
     );
-    const abiertas = ejecuciones.some(
-      (inspeccion) => !['CERRADA', 'CERRADA_INCOMPLETA'].includes(inspeccion.estado),
-    );
+    const abiertas = ejecuciones.some((inspeccion) => inspeccion.estado !== 'CERRADA');
     return {
       ...formato,
       cantidadInspecciones: ejecuciones.length,
       estadoEjecucion: !ejecuciones.length ? 'PENDIENTE' : abiertas ? 'EN_PROCESO' : 'COMPLETADA',
     };
   });
-  return { orden, productos, formatos: resumenFormatos, inspecciones };
+  const [solicitudes, estadoCalidad] = await Promise.all([
+    listarSolicitudes(ordenId),
+    obtenerEstadoCalidad(ordenId),
+  ]);
+  return { orden, productos, formatos: resumenFormatos, inspecciones, solicitudes, estadoCalidad };
 };
 
-const iniciar = async ({ ordenId, formatoId, productoId, lote, usuarioId, transaction }) => {
-  const orden = await obtenerOrden(ordenId, transaction, true);
+const prepararInspeccion = async ({ ordenId, formatoId, productoId, lote, transaction }) => {
+  const orden = await obtenerOrden(ordenId, transaction, true, true);
   const version = await VersionFormato.findOne({
     where: { formatoCalidadId: formatoId, estadoVersion: 'PUBLICADO' },
     include: [
@@ -166,6 +170,12 @@ const iniciar = async ({ ordenId, formatoId, productoId, lote, usuarioId, transa
     : null;
   if (lote && lote !== resultado?.lotePt)
     throw new ApiError('El lote no pertenece al PT de esta OT', 422);
+  return { orden, version, producto, resultado };
+};
+
+const iniciar = async (args) => {
+  const { orden, version, producto, resultado } = await prepararInspeccion(args);
+  const { usuarioId, transaction } = args;
   return Inspeccion.create(
     {
       versionFormatoId: version.id,
@@ -183,4 +193,76 @@ const iniciar = async ({ ordenId, formatoId, productoId, lote, usuarioId, transa
   );
 };
 
-module.exports = { formatosPublicados, listarInspecciones, obtenerContexto, iniciar };
+const incluirSolicitud = [
+  { model: OrdenProduccion, as: 'orden', attributes: ['id', 'numero', 'tipoOrden', 'estado'] },
+  { model: FormatoCalidad, as: 'formato', attributes: ['id', 'codigo', 'nombre'] },
+  { model: Producto, as: 'producto', attributes: ['id', 'codigo', 'nombre'] },
+  { model: Usuario, as: 'solicitante', attributes: usuarioPublico },
+  {
+    model: Inspeccion,
+    as: 'inspeccion',
+    attributes: ['id', 'estado', 'fechaInicio', 'fechaCierre'],
+  },
+];
+const listarSolicitudes = async (ordenId) =>
+  SolicitudInspeccionProduccion.findAll({
+    where: ordenId ? { ordenProduccionId: ordenId } : { inspeccionId: null },
+    include: incluirSolicitud,
+    order: [['fechaSolicitud', 'ASC']],
+  });
+
+const solicitar = async (args) => {
+  const { orden, producto } = await prepararInspeccion(args);
+  const solicitudes = await SolicitudInspeccionProduccion.findAll({
+    where: {
+      ordenProduccionId: orden.id,
+      formatoCalidadId: args.formatoId,
+      productoId: producto?.id || null,
+    },
+    include: [{ model: Inspeccion, as: 'inspeccion' }],
+    transaction: args.transaction,
+  });
+  const pendiente = solicitudes.find((s) => !s.inspeccionId || s.inspeccion?.estado !== 'CERRADA');
+  if (pendiente) return pendiente;
+  return SolicitudInspeccionProduccion.create(
+    {
+      ordenProduccionId: orden.id,
+      formatoCalidadId: args.formatoId,
+      productoId: producto?.id || null,
+      solicitadaPor: args.usuarioId,
+      fechaSolicitud: new Date(),
+    },
+    { transaction: args.transaction },
+  );
+};
+
+const atenderSolicitud = async (id, usuarioId, transaction) => {
+  const previa = await SolicitudInspeccionProduccion.findByPk(id, { transaction });
+  if (!previa) throw new ApiError('Solicitud de inspección no encontrada', 404);
+  // Mismo orden de bloqueos que solicitar/cerrar: primero la orden, luego la solicitud.
+  await obtenerOrden(previa.ordenProduccionId, transaction, true, true);
+  const solicitud = await SolicitudInspeccionProduccion.findByPk(id, {
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  if (solicitud.inspeccionId) return Inspeccion.findByPk(solicitud.inspeccionId, { transaction });
+  const inspeccion = await iniciar({
+    ordenId: solicitud.ordenProduccionId,
+    formatoId: solicitud.formatoCalidadId,
+    productoId: solicitud.productoId,
+    usuarioId,
+    transaction,
+  });
+  await solicitud.update({ inspeccionId: inspeccion.id }, { transaction });
+  return inspeccion;
+};
+
+module.exports = {
+  formatosPublicados,
+  listarInspecciones,
+  obtenerContexto,
+  iniciar,
+  solicitar,
+  listarSolicitudes,
+  atenderSolicitud,
+};
