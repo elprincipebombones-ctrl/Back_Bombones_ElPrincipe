@@ -75,6 +75,8 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
     'OrdenProduccionSimulacion',
     'OrdenProduccionSimulacionDetalle',
     'OrdenProduccionSimulacionLote',
+    'Inspeccion',
+    'Desviacion',
   ];
   for (const name of names) {
     const model = models[name];
@@ -110,6 +112,10 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
   await migrationSolicitudes.down(qi);
   await migrationSolicitudes.up(qi);
   await migrationSe.up(qi);
+  const migrationCalidad = require('../database/migrations/20261206000001-solicitudes-calidad-produccion');
+  await migrationCalidad.up(qi, require('sequelize'));
+  await migrationCalidad.down(qi);
+  await migrationCalidad.up(qi, require('sequelize'));
   await migrationSe.down(qi);
   await migrationSe.up(qi);
   assert.equal(await models.Bodega.count({ where: { codigo: 'PEP' } }), 1);
@@ -1072,6 +1078,83 @@ test('PEP: liberación, inicio, parciales FEFO, aislamiento, rollback y trazabil
         },
       );
       assert.deepEqual(vinculadas.map((x) => x.numero).sort(), [os.numero, opFinal.numero].sort());
+
+      // Solicitar no inicia una inspección ni asigna al solicitante como inspector.
+      const calidad = require('../services/calidad/inspecciones-produccion.service');
+      const { obtenerEstadoCalidad } = require('../services/produccion/estado-calidad.service');
+      const tipo = await models.TipoInspeccion.create({
+        codigo: 'PRODUCCION',
+        nombre: 'Producción',
+      });
+      const formato = await models.FormatoCalidad.create({
+        codigo: 'PCC-Q',
+        nombre: 'Control final',
+        tipoInspeccionId: tipo.id,
+      });
+      await models.VersionFormato.create({
+        formatoCalidadId: formato.id,
+        numeroVersion: 1,
+        fechaVigenciaDesde: '2026-01-01',
+        estadoVersion: 'PUBLICADO',
+      });
+      const solicitar = () =>
+        models.sequelize.transaction((transaction) =>
+          calidad.solicitar({
+            ordenId: opFinal.id,
+            formatoId: formato.id,
+            productoId: ptFinal.id,
+            usuarioId,
+            transaction,
+          }),
+        );
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).estado, 'PENDIENTE');
+      const solicitud = await solicitar();
+      assert.equal((await solicitar()).id, solicitud.id);
+      assert.equal(await models.Inspeccion.count(), 0);
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).estado, 'SOLICITADA');
+      await assert.rejects(
+        models.sequelize.transaction((transaction) =>
+          control.prepararCierre(opFinal.id, transaction),
+        ),
+        /Calidad pendientes/,
+      );
+      const inspectorId = randomUUID();
+      await pg.query('INSERT INTO usuarios(id) VALUES ($1)', [inspectorId]);
+      const inspeccion = await models.sequelize.transaction((transaction) =>
+        calidad.atenderSolicitud(solicitud.id, inspectorId, transaction),
+      );
+      assert.equal(inspeccion.iniciadaPor, inspectorId);
+      assert(inspeccion.fechaInicio >= solicitud.fechaSolicitud);
+      assert.equal(
+        (
+          await models.sequelize.transaction((transaction) =>
+            calidad.atenderSolicitud(solicitud.id, inspectorId, transaction),
+          )
+        ).id,
+        inspeccion.id,
+      );
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).estado, 'EN_REVISION');
+      await inspeccion.update({ estado: 'CERRADA_INCOMPLETA' });
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).liberada, false);
+      const incompleta = await calidad.obtenerContexto(opFinal.id);
+      assert.equal(incompleta.formatos[0].estadoEjecucion, 'EN_PROCESO');
+      assert.equal(incompleta.inspecciones[0].resultado, null);
+      await inspeccion.update({
+        estado: 'CERRADA',
+        cerradaPor: inspectorId,
+        fechaCierre: new Date(),
+      });
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).estado, 'LIBERADA');
+      const revision = await models.sequelize.transaction((transaction) =>
+        control.prepararCierre(opFinal.id, transaction),
+      );
+      assert(revision.resultados.length > 0);
+      const contextoCalidad = await calidad.obtenerContexto(opFinal.id);
+      assert.equal(contextoCalidad.solicitudes[0].inspeccionId, inspeccion.id);
+      assert.equal(contextoCalidad.estadoCalidad.liberada, true);
+      // Una solicitud de otro formato pendiente sigue bloqueando aunque el primero esté cerrado.
+      await solicitar();
+      assert.equal((await obtenerEstadoCalidad(opFinal.id)).liberada, false);
     },
   );
 });

@@ -1,10 +1,9 @@
+const { obtenerEstadoCalidad } = require('./estado-calidad.service');
 const { Op } = require('sequelize');
 
 const {
   Bodega,
   DetalleMovimiento,
-  FormatoCalidad,
-  Inspeccion,
   MermaProduccion,
   MotivoMerma,
   MovimientoInventario,
@@ -13,10 +12,8 @@ const {
   Producto,
   ResultadoProduccion,
   SolicitudMovimientoOt,
-  TipoInspeccion,
   UnidadMedida,
   Usuario,
-  VersionFormato,
 } = require('../../models');
 
 const { listarParciales, saldosPep, siguienteNumero } = require('./produccion-parcial.service');
@@ -369,6 +366,7 @@ const obtenerDetalleControl = async (id, transaction) => {
   }
   return {
     parciales,
+    estadoCalidad: await obtenerEstadoCalidad(orden.id, transaction),
     orden: {
       id: orden.id,
       numero: orden.numero,
@@ -583,63 +581,13 @@ const eliminarMerma = async (ordenId, mermaId, transaction) => {
 };
 
 const validarCalidadParaCierre = async (ordenId, transaction) => {
-  const formatos = await FormatoCalidad.findAll({
-    where: { estado: true },
-    attributes: ['id', 'codigo', 'nombre'],
-    include: [
-      {
-        model: TipoInspeccion,
-        as: 'tipoInspeccion',
-        where: { codigo: 'PRODUCCION', estado: true },
-        required: true,
-        attributes: [],
-      },
-      {
-        model: VersionFormato,
-        as: 'versiones',
-        where: { estadoVersion: 'PUBLICADO' },
-        required: true,
-        attributes: ['id'],
-      },
-    ],
-    transaction,
-  });
-
-  if (!formatos.length) return;
-
-  const inspecciones = await Inspeccion.findAll({
-    where: { ordenProduccionId: ordenId },
-    attributes: ['id', 'estado', 'versionFormatoId'],
-    include: [
-      {
-        model: VersionFormato,
-        as: 'version',
-        attributes: ['id', 'formatoCalidadId'],
-      },
-    ],
-    transaction,
-  });
-
-  const pendientes = formatos.filter((formato) => {
-    const ejecuciones = inspecciones.filter(
-      (inspeccion) => inspeccion.version?.formatoCalidadId === formato.id,
-    );
-    return !ejecuciones.length || ejecuciones.some((inspeccion) => inspeccion.estado !== 'CERRADA');
-  });
-
-  if (pendientes.length) {
+  const calidad = await obtenerEstadoCalidad(ordenId, transaction);
+  if (!calidad.liberada)
     throw new ControlProduccionError(
-      'No se puede cerrar la producción: hay controles de Calidad pendientes o sin liberación aprobada',
+      'No se puede cerrar la producción: hay solicitudes o controles de Calidad pendientes de liberación',
       409,
-      {
-        formatosPendientes: pendientes.map((formato) => ({
-          id: formato.id,
-          codigo: formato.codigo,
-          nombre: formato.nombre,
-        })),
-      },
+      calidad,
     );
-  }
 };
 
 const validarBaseCierre = async (orden, transaction) => {
